@@ -6417,6 +6417,7 @@ impl CodeIntelEngine {
     }
 
     /// Get the diff for a specific commit
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_commit_diff(
         &self,
         repo: &str,
@@ -6425,6 +6426,7 @@ impl CodeIntelEngine {
         path: Option<&str>,
         max_bytes: Option<usize>,
         context_lines: Option<usize>,
+        function_context: bool,
     ) -> Result<String> {
         let repo_key = self.resolve_repo(repo)?;
         // A commit's path is a pathspec, not a file that has to exist now: the
@@ -6440,7 +6442,7 @@ impl CodeIntelEngine {
             )
         })?;
 
-        let diff = git_repo.commit_diff(commit, base, path, context_lines)?;
+        let diff = git_repo.commit_diff(commit, base, path, context_lines, function_context)?;
         let files = split_diff_by_file(&diff);
 
         let mut output = String::new();
@@ -11309,7 +11311,7 @@ similarity index 90%
         let repo_arg = repo.to_str().unwrap();
 
         let diff = engine
-            .get_commit_diff(repo_arg, "HEAD", None, None, None, None)
+            .get_commit_diff(repo_arg, "HEAD", None, None, None, None, false)
             .await
             .unwrap();
         assert!(diff.contains("**Files changed**: 3"), "diff was: {}", diff);
@@ -11322,14 +11324,22 @@ similarity index 90%
 
         // The deleted file is gone from the working tree; its diff is not.
         let deleted = engine
-            .get_commit_diff(repo_arg, "HEAD", None, Some("test_ctests.py"), None, None)
+            .get_commit_diff(
+                repo_arg,
+                "HEAD",
+                None,
+                Some("test_ctests.py"),
+                None,
+                None,
+                false,
+            )
             .await
             .unwrap();
         assert!(deleted.contains("-import pytest"), "diff was: {}", deleted);
 
         // A caller comparing two commits in one answer asks for less.
         let capped = engine
-            .get_commit_diff(repo_arg, "HEAD", None, None, Some(6 * 1024), None)
+            .get_commit_diff(repo_arg, "HEAD", None, None, Some(6 * 1024), None, false)
             .await
             .unwrap();
         assert!(capped.len() < diff.len(), "max_bytes did not shrink");
@@ -11367,7 +11377,7 @@ similarity index 90%
         let repo_arg = repo.to_str().unwrap();
 
         let combined = engine
-            .get_commit_diff(repo_arg, "HEAD", Some("HEAD~2"), None, None, None)
+            .get_commit_diff(repo_arg, "HEAD", Some("HEAD~2"), None, None, None, false)
             .await
             .unwrap();
         assert!(
@@ -11387,6 +11397,7 @@ similarity index 90%
                 Some("xyz_b.txt"),
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -11396,7 +11407,7 @@ similarity index 90%
         );
 
         let bad = engine
-            .get_commit_diff(repo_arg, "HEAD", Some("-x"), None, None, None)
+            .get_commit_diff(repo_arg, "HEAD", Some("-x"), None, None, None, false)
             .await;
         assert!(bad.is_err());
     }
