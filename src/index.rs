@@ -7614,6 +7614,23 @@ impl CodeIntelEngine {
             )
         })?;
 
+        // "Found 0 callers" for a name the index lacks reads as an uncalled function.
+        let is_indexed_symbol = self.symbols.get(&repo).is_some_and(|symbols| {
+            symbols
+                .iter()
+                .any(|s| s.name == function || s.qualified_name.as_deref() == Some(function))
+        });
+        if call_graph.keys_for_query(function).is_empty()
+            && !is_indexed_symbol
+            && call_graph.get_callers(function).is_empty()
+        {
+            return Err(anyhow!(
+                "Symbol '{}' not found in repository '{}'.",
+                function,
+                repo
+            ));
+        }
+
         let mut output = String::new();
         output.push_str(&format!("# Callers of `{}`\n\n", function));
         output.push_str(&ambiguity_note(&call_graph, function));
