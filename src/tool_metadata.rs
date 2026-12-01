@@ -161,7 +161,7 @@ lazy_static! {
 
         map.insert("get_file", ToolMetadata {
             name: "get_file",
-            description: "File contents, optionally one contiguous start_line..end_line range. For context around scattered line numbers use get_excerpt. Pass revision (branch, tag or commit) to read the file as of that revision; requires --git.",
+            description: "File contents, optionally one contiguous start_line..end_line range. A long file without a range returns its symbol outline with line numbers; use it instead of reading the whole file. For context around scattered line numbers use get_excerpt. Pass revision (branch, tag or commit) to read the file as of that revision; requires --git.",
             category: ToolCategory::Repository,
             tags: ["file", "read", "content"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -185,7 +185,7 @@ lazy_static! {
 
         map.insert("get_excerpt", ToolMetadata {
             name: "get_excerpt",
-            description: "Context around a list of specific line numbers, expanded to function or class boundaries. Takes `lines`; a `start_line`/`end_line` range is read as one plain range, like get_file.",
+            description: "Context around a list of specific line numbers, expanded to function or class boundaries. Takes `lines`; a `start_line`/`end_line` range is read as one plain range, like get_file. Use it instead of reading a whole file when you know the lines.",
             category: ToolCategory::Repository,
             tags: ["excerpt", "context", "lines", "code"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -348,7 +348,7 @@ lazy_static! {
 
         map.insert("find_symbols", ToolMetadata {
             name: "find_symbols",
-            description: "Find structs, classes, enums, interfaces, functions and methods by name pattern or kind. Exact and glob matching; for typo tolerance use workspace_symbol_search.",
+            description: "Find structs, classes, enums, interfaces, functions and methods by name pattern or kind. Exact and glob matching; for typo tolerance use workspace_symbol_search. With file_pattern it lists a file's symbols and lines, in place of reading the file.",
             category: ToolCategory::Symbols,
             tags: ["symbols", "find", "search", "structs", "functions"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -373,7 +373,7 @@ lazy_static! {
 
         map.insert("get_symbol_definition", ToolMetadata {
             name: "get_symbol_definition",
-            description: "Get the full definition of a symbol with surrounding context. Returns the source code with line numbers.",
+            description: "Get the full definition of a symbol with surrounding context. Returns the source code with line numbers. Use it instead of reading the file that holds the function or type.",
             category: ToolCategory::Symbols,
             tags: ["symbol", "definition", "source", "context"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -578,7 +578,7 @@ lazy_static! {
 
         map.insert("get_callers", ToolMetadata {
             name: "get_callers",
-            description: "Find functions that call a given function. Requires --call-graph flag.",
+            description: "Find functions that call a given function. Requires --call-graph flag. Use it instead of reading files to find who calls a function.",
             category: ToolCategory::CallGraph,
             tags: ["callers", "callgraph", "references", "analysis"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
