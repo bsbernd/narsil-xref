@@ -5,6 +5,7 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::process::Command;
 
@@ -831,12 +832,14 @@ impl GitRepo {
     /// the whole tree.
     ///
     /// git log -L lists every commit that changed the function's lines, also
-    /// under an earlier file name. git finds the function by its name at
-    /// the start of a line. When git finds none, as for a struct field or a
+    /// under an earlier file name. In a file with `line_ranges` entries git
+    /// follows those lines. In other files git finds the function by its name
+    /// at the start of a line. When git finds none, as for a struct field or a
     /// name used only in calls, -S lists the commits that add or remove the name.
     pub fn symbol_history(
         &self,
         file_paths: &[String],
+        line_ranges: &[(String, RangeInclusive<usize>)],
         function_name: &str,
         max_commits: usize,
     ) -> Result<(Vec<FileCommit>, String)> {
@@ -852,9 +855,18 @@ impl GitRepo {
                 "--format=%x00%H|%h|%an|%ae|%at|%s".to_string(),
                 format!("-{}", max_commits),
             ];
-            // \< and \> stop xyz_a from matching the line of xyz_abc.
             for file_path in file_paths {
-                args.push(format!("-L:\\<{}\\>:{}", function_name, file_path));
+                let mut ranges = line_ranges
+                    .iter()
+                    .filter(|(range_file, _)| range_file == file_path)
+                    .peekable();
+                if ranges.peek().is_none() {
+                    // \< and \> stop xyz_a from matching the line of xyz_abc.
+                    args.push(format!("-L:\\<{}\\>:{}", function_name, file_path));
+                }
+                for (_, lines) in ranges {
+                    args.push(format!("-L{},{}:{}", lines.start(), lines.end(), file_path));
+                }
             }
             let output = Command::new("git")
                 .args(&args)
@@ -2129,7 +2141,7 @@ mod tests {
 
         let repo = GitRepo::new(p).unwrap();
         let paths = vec!["a.c".to_string(), "b.c".to_string()];
-        let (history, _) = repo.symbol_history(&paths, "shared", 10).unwrap();
+        let (history, _) = repo.symbol_history(&paths, &[], "shared", 10).unwrap();
         assert_eq!(history.len(), 1, "history was: {:?}", history);
         assert_eq!(history[0].subject, "add shared");
         // Regression: every commit came back as "+0 -0 across 0 file(s)".
@@ -2161,7 +2173,7 @@ mod tests {
 
         let repo = GitRepo::new(p).unwrap();
         let paths = vec!["xyz_new.c".to_string()];
-        let (history, method) = repo.symbol_history(&paths, "xyz_a", 10).unwrap();
+        let (history, method) = repo.symbol_history(&paths, &[], "xyz_a", 10).unwrap();
         let subjects: Vec<&str> = history
             .iter()
             .map(|commit| commit.subject.as_str())
@@ -2178,7 +2190,7 @@ mod tests {
         );
 
         // A struct field starts no line, so git -L finds no function for it.
-        let (history, method) = repo.symbol_history(&paths, "xyz_field", 10).unwrap();
+        let (history, method) = repo.symbol_history(&paths, &[], "xyz_field", 10).unwrap();
         assert_eq!(history.len(), 1, "{history:?}");
         assert!(method.starts_with("git log -S"), "{method}");
         assert!(method.contains("no match"), "{method}");

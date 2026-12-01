@@ -6389,7 +6389,10 @@ impl CodeIntelEngine {
             )
         })?;
 
-        let (history, method) = git_repo.symbol_history(&paths, symbol, max_commits)?;
+        let mut line_ranges = self.symbol_line_ranges(&repo_key, symbol);
+        line_ranges.retain(|(file, _)| paths.contains(file));
+        let (history, method) =
+            git_repo.symbol_history(&paths, &line_ranges, symbol, max_commits)?;
         let mut output = git_repo.history_markdown(&history);
         output.push_str(&format!("\n**Method**: {}\n", method));
         if path.is_empty() {
@@ -6402,18 +6405,36 @@ impl CodeIntelEngine {
 
     /// Repo-relative files where `symbol` is indexed.
     fn symbol_files(&self, repo_key: &str, symbol: &str) -> Vec<String> {
-        let Some(symbols) = self.symbols.get(repo_key) else {
-            return Vec::new();
-        };
-        let mut files: Vec<String> = symbols
-            .value()
-            .iter()
-            .filter(|indexed| indexed.name == symbol)
-            .map(|indexed| indexed.file_path.clone())
+        let mut files: Vec<String> = self
+            .symbol_line_ranges(repo_key, symbol)
+            .into_iter()
+            .map(|(file, _)| file)
             .collect();
         files.sort();
         files.dedup();
         files
+    }
+
+    /// Repo-relative file and lines of every indexed definition of `symbol`.
+    fn symbol_line_ranges(
+        &self,
+        repo_key: &str,
+        symbol: &str,
+    ) -> Vec<(String, std::ops::RangeInclusive<usize>)> {
+        let Some(symbols) = self.symbols.get(repo_key) else {
+            return Vec::new();
+        };
+        symbols
+            .value()
+            .iter()
+            .filter(|indexed| indexed.name == symbol)
+            .map(|indexed| {
+                (
+                    indexed.file_path.clone(),
+                    indexed.start_line..=indexed.end_line,
+                )
+            })
+            .collect()
     }
 
     /// Get the diff for a specific commit
@@ -10945,6 +10966,56 @@ mod tests {
         assert!(!is_merge_conflict_artifact(Path::new(
             "src/backup_service.c"
         )));
+    }
+
+    /// git finds no function at an indented line, so a method body edit
+    /// needs the indexed lines of the method.
+    #[tokio::test]
+    async fn get_symbol_history_follows_an_indented_method() {
+        let dir = TempDir::new().unwrap();
+        let repo_path = dir.path();
+        run_git(repo_path, &["init", "-q"]);
+        let source = "pub struct XyzType;\n\n\
+                      impl XyzType {\n    \
+                      pub fn xyz_method(&self) -> u32 {\n        1\n    }\n}\n\n\
+                      pub fn xyz_other() -> u32 {\n    5\n}\n";
+        write_file(&repo_path.join("xyz.rs"), source);
+        run_git(repo_path, &["add", "xyz.rs"]);
+        run_git(repo_path, &["commit", "-q", "-m", "add xyz_method"]);
+        let source = source.replace("        1\n", "        2\n");
+        write_file(&repo_path.join("xyz.rs"), &source);
+        run_git(
+            repo_path,
+            &["commit", "-qa", "-m", "edit the xyz_method body"],
+        );
+        let source = source.replace("    5\n", "    6\n");
+        write_file(&repo_path.join("xyz.rs"), &source);
+        run_git(
+            repo_path,
+            &["commit", "-qa", "-m", "edit the xyz_other body"],
+        );
+
+        let temp = TempDir::new().unwrap();
+        let engine = CodeIntelEngine::with_options(
+            temp.path().join("index"),
+            vec![repo_path.to_path_buf()],
+            EngineOptions {
+                git_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(repo_path).unwrap();
+
+        let output = engine
+            .get_symbol_history(&repo_key, "", "xyz_method", 10)
+            .await
+            .unwrap();
+        assert!(output.contains("**Method**: git log -L"), "{output}");
+        assert!(output.contains("edit the xyz_method body"), "{output}");
+        assert!(!output.contains("edit the xyz_other body"), "{output}");
     }
 
     /// A branch far ahead of its upstream, with a large working tree, used
