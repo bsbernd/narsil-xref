@@ -746,6 +746,9 @@ lazy_static! {
                 "properties": {
                     "repo": {"type": "string"},
                     "days": {"type": "integer", "description": "Number of days to look back (default: 7)"},
+                    "since": {"type": "string", "description": "Date such as 2026-10-25 to list commits from (git --since); replaces days"},
+                    "branch": {"type": "string", "description": "Revision to list instead of HEAD"},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Files or directories; lists only commits touching them"},
                     "limit": {"type": "integer", "description": "Max commits to list (default: 20; 0 = all). At most 500 commits are read, so a count of 500 may be a lower bound"},
                     "offset": {"type": "integer", "description": "Index of the first commit to list (default: 0)"}
                 },
