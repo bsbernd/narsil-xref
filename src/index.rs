@@ -305,10 +305,9 @@ fn is_merge_conflict_artifact(path: &Path) -> bool {
 }
 
 /// How long a query waits for an in-flight index update before it is refused.
-/// Long enough to absorb the incremental batches a save or a small commit
-/// triggers — those finish in well under a second, and a caller told to retry
-/// waits longer than that anyway — while still far short of a checkout.
-const INDEX_LEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+/// Covers a kernel-tree watch batch or index pass, which take several seconds,
+/// and stays well below the stdio proxy's UPSTREAM_TIMEOUT (60 s).
+const INDEX_LEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How a repository came to be registered. Only an adopted repo is ever swept:
 /// the repos a server was started with are its declared set, however long they
@@ -12306,7 +12305,7 @@ similarity index 90%
         let waited = std::time::Instant::now();
         let err = engine.reindex(Some(&repo_key)).await.unwrap_err();
         assert!(
-            waited.elapsed() < std::time::Duration::from_secs(10),
+            waited.elapsed() < INDEX_LEASE_GRACE + std::time::Duration::from_secs(5),
             "blocked instead of returning EAGAIN: {:?}",
             waited.elapsed()
         );
