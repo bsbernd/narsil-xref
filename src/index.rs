@@ -9590,8 +9590,9 @@ async fn build_definition_map(
                     .par_iter()
                     .filter_map(|file| {
                         let stamp = crate::persist::file_stamp(file)?;
-                        let content = std::fs::read_to_string(file).ok()?;
-                        let definitions = parser.definition_names(file, &content).ok()?;
+                        let content = std::fs::read_to_string(file).unwrap_or_default();
+                        let definitions =
+                            parser.definition_names(file, &content).unwrap_or_default();
                         let relative = file
                             .strip_prefix(&root)
                             .unwrap_or(file)
@@ -13769,5 +13770,34 @@ similarity index 90%
             "RSS went from {peak} to {after} bytes, only {released} returned"
         );
         drop(kept);
+    }
+
+    // A file of an unsupported type or with non-UTF-8 content is stamped with no definitions.
+    #[tokio::test]
+    async fn definition_map_stamps_unsupported_files() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        write_file(&repo.join("a.c"), "int alpha_fn(void) { return 1; }\n");
+        write_file(&repo.join("notes.txt"), "plain notes\n");
+        std::fs::write(repo.join("logo.gif"), [0x47, 0x49, 0x46, 0xff, 0xfe]).unwrap();
+        let files = vec![
+            repo.join("a.c"),
+            repo.join("notes.txt"),
+            repo.join("logo.gif"),
+        ];
+        let store = Arc::new(crate::persist::IndexStore::new(temp.path().join("idx")).unwrap());
+        let parser = Arc::new(LanguageParser::new().unwrap());
+
+        let first = build_definition_map(
+            Arc::clone(&store),
+            Arc::clone(&parser),
+            repo.clone(),
+            "repo".to_string(),
+            files.clone(),
+        )
+        .await;
+        assert!(first);
+        let second = build_definition_map(store, parser, repo, "repo".to_string(), files).await;
+        assert!(!second, "second build must find nothing changed");
     }
 }
