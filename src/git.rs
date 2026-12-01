@@ -1044,16 +1044,31 @@ impl GitRepo {
         md.push_str("| Line | Author | Date | Commit | Summary |\n");
         md.push_str("|------|--------|------|--------|---------|");
 
-        for info in blame {
+        let mut first = 0;
+        while first < blame.len() {
+            let info = &blame[first];
+            let mut last = first;
+            while last + 1 < blame.len()
+                && blame[last + 1].commit == info.commit
+                && blame[last + 1].line_number == blame[last].line_number + 1
+            {
+                last += 1;
+            }
+            let lines = if last == first {
+                info.line_number.to_string()
+            } else {
+                format!("{}-{}", info.line_number, blame[last].line_number)
+            };
             let date = chrono_lite_format(info.timestamp);
             md.push_str(&format!(
                 "\n| {} | {} | {} | `{}` | {} |",
-                info.line_number,
+                lines,
                 info.author,
                 date,
                 &info.commit[..7],
                 truncate(&info.summary, 40)
             ));
+            first = last + 1;
         }
 
         md
@@ -2188,5 +2203,36 @@ mod tests {
         assert_eq!(blame[0].author, "Test Author");
         assert_eq!(blame[0].line_number, 1);
         assert_eq!(blame[0].summary, "fix(widget): rename the gadget écran");
+    }
+
+    /// Consecutive lines of one commit form a single row with a line range.
+    #[test]
+    fn test_blame_markdown_groups_lines_per_commit() {
+        let repo = GitRepo {
+            root: std::path::PathBuf::from("."),
+        };
+        let line = |commit: &str, line_number: usize| BlameInfo {
+            commit: commit.repeat(40),
+            author: "Test Author".to_string(),
+            author_email: String::new(),
+            timestamp: 1700000000,
+            summary: "xyz change".to_string(),
+            line_number,
+        };
+        let blame = vec![
+            line("a", 520),
+            line("a", 521),
+            line("a", 522),
+            line("b", 523),
+            line("a", 524),
+        ];
+
+        let md = repo.blame_markdown(&blame);
+        let rows: Vec<&str> = md.lines().skip(2).collect();
+
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with("| 520-522 |"));
+        assert!(rows[1].starts_with("| 523 |"));
+        assert!(rows[2].starts_with("| 524 |"));
     }
 }
