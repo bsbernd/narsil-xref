@@ -2000,7 +2000,13 @@ impl CodeIntelEngine {
                 );
             } else if crate::gtags::gtags_binary_present() {
                 if let Some(gtags) = &self.gtags_manager {
+                    let gtags_start = std::time::Instant::now();
                     gtags.ensure_database(path).await;
+                    info!(
+                        "timing: gtags ensure_database in {:?} for {}",
+                        gtags_start.elapsed(),
+                        repo_name
+                    );
                 }
             }
         }
@@ -2015,7 +2021,13 @@ impl CodeIntelEngine {
         {
             if self.gtags_generate_for_repo(path) && crate::gtags::gtags_binary_present() {
                 if let Some(gtags) = &self.gtags_manager {
+                    let gtags_start = std::time::Instant::now();
                     gtags.update_database(path).await;
+                    info!(
+                        "timing: gtags update_database in {:?} for {}",
+                        gtags_start.elapsed(),
+                        repo_name
+                    );
                 }
             } else {
                 warn!(
@@ -2043,17 +2055,37 @@ impl CodeIntelEngine {
                     })
                     .collect()
             };
+        let base_parse_start = std::time::Instant::now();
         let mut parsed_results = parse_files(&files);
+        info!(
+            "timing: base parse_files of {} files in {:?} for {}",
+            files.len(),
+            base_parse_start.elapsed(),
+            repo_name
+        );
 
         // --index-filter keeps only the files its rules name, so a definition or
         // header that in-scope code calls or includes directly is left out and
         // reads as "not indexed". Index those specific files too.
         if repo_index_filtered {
+            let pull_in_start = std::time::Instant::now();
             let pulled_in = self
                 .pull_in_referenced_files(path, &all_files, &parsed_results)
                 .await;
+            info!(
+                "timing: pull_in_referenced_files in {:?} for {}",
+                pull_in_start.elapsed(),
+                repo_name
+            );
             if !pulled_in.files.is_empty() {
+                let extra_parse_start = std::time::Instant::now();
                 let extra = parse_files(&pulled_in.files);
+                info!(
+                    "timing: parse_files of {} pulled-in files in {:?} for {}",
+                    pulled_in.files.len(),
+                    extra_parse_start.elapsed(),
+                    repo_name
+                );
                 info!(
                     "--index-filter: pulled in {} file(s) referenced by in-scope code in {} \
                      ({} via #include, {} via gtags, {} via definition map)",
@@ -2318,6 +2350,7 @@ impl CodeIntelEngine {
         }
 
         // Batch-insert all pre-tokenized search documents under a single write lock.
+        let search_add_start = std::time::Instant::now();
         self.search_index.batch_add_documents(search_docs);
 
         // TF-IDF vocabulary finalisation — skip when symbols came from the
@@ -2328,6 +2361,11 @@ impl CodeIntelEngine {
             // accumulated before the single O(V log V) sort.
             self.embedding_engine.finalize();
         }
+        info!(
+            "timing: search batch_add_documents + embedding finalize in {:?} for {}",
+            search_add_start.elapsed(),
+            repo_name
+        );
 
         // Fold in the newly pulled-in files' symbols before the count is
         // reported, so the log describes what the index actually holds.
@@ -2441,8 +2479,14 @@ impl CodeIntelEngine {
         if repo_index_filtered {
             let mut repo_files: Vec<PathBuf> = all_files.into_iter().collect();
             repo_files.sort();
+            let definition_build_start = std::time::Instant::now();
             self.spawn_definition_build(path, &repo_name, repo_files)
                 .await;
+            info!(
+                "timing: spawn_definition_build in {:?} for {}",
+                definition_build_start.elapsed(),
+                repo_name
+            );
         }
 
         Ok(())
@@ -2591,6 +2635,7 @@ impl CodeIntelEngine {
 
         // Headers. The same header is included by many files, so collect the
         // distinct (including directory, target) pairs and resolve each once.
+        let include_start = std::time::Instant::now();
         let mut includes: BTreeSet<(&Path, String)> = BTreeSet::new();
         for (file, content, _) in base {
             let is_cxx = file
@@ -2634,21 +2679,39 @@ impl CodeIntelEngine {
                 }
             }
         }
+        info!(
+            "timing: include resolution in {:?} for {:?}",
+            include_start.elapsed(),
+            repo_path
+        );
 
         // Callees no in-scope file defines. gtags and the definition map answer
         // the same question about them, so resolve the names once.
+        let unresolved_start = std::time::Instant::now();
         let unresolved = unresolved_callee_names(base);
+        info!(
+            "timing: unresolved_callee_names ({} names) in {:?} for {:?}",
+            unresolved.len(),
+            unresolved_start.elapsed(),
+            repo_path
+        );
 
         // gtags indexes the whole repo regardless of --index-filter, so it can
         // name the file holding a definition the filter dropped.
         if !unresolved.is_empty() {
             if let Some(gtags) = &self.gtags_manager {
                 if self.gtags_repo_enabled(repo_path) {
+                    let gtags_start = std::time::Instant::now();
                     for rel in gtags.find_definition_files(&unresolved, repo_path).await {
                         candidates
                             .entry(repo_path.join(rel))
                             .or_insert(PullInSource::Gtags);
                     }
+                    info!(
+                        "timing: gtags find_definition_files in {:?} for {:?}",
+                        gtags_start.elapsed(),
+                        repo_path
+                    );
                 }
             }
         }
@@ -2660,7 +2723,14 @@ impl CodeIntelEngine {
         if !unresolved.is_empty() {
             if let Some(store) = &self.index_store {
                 if store.definition_stats(repo_path).is_some() {
-                    match store.definitions_of(repo_path, &unresolved) {
+                    let lookup_start = std::time::Instant::now();
+                    let looked_up = store.definitions_of(repo_path, &unresolved);
+                    info!(
+                        "timing: definition map definitions_of in {:?} for {:?}",
+                        lookup_start.elapsed(),
+                        repo_path
+                    );
+                    match looked_up {
                         Ok(hits) => {
                             for hit in hits {
                                 candidates
