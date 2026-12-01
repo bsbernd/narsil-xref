@@ -6634,9 +6634,17 @@ impl CodeIntelEngine {
         &self,
         repo: &str,
         days: u32,
+        since: Option<&str>,
+        branch: Option<&str>,
+        paths: &[String],
         window: response_budget::ListWindow,
     ) -> Result<String> {
         let repo_key = self.resolve_repo(repo)?;
+        // A path the commits deleted is gone from the working tree, so check
+        // containment only.
+        for path in paths {
+            validate_pathspec(path)?;
+        }
         let git_repo = self.git_repos.get(&repo_key).ok_or_else(|| {
             anyhow!(
                 "Git not available for {}. Enable with --git flag.",
@@ -6644,10 +6652,13 @@ impl CodeIntelEngine {
             )
         })?;
 
-        let changes = git_repo.recent_changes(days)?;
+        let changes = git_repo.recent_changes(days, since, branch, paths)?;
 
         let mut output = String::new();
-        output.push_str(&format!("# Recent Changes (last {} days)\n\n", days));
+        match since {
+            Some(since) => output.push_str(&format!("# Recent Changes (since {})\n\n", since)),
+            None => output.push_str(&format!("# Recent Changes (last {} days)\n\n", days)),
+        }
         // GitRepo::recent_changes stops reading at MAX_LOG_COMMITS, so a count
         // equal to it may be a lower bound.
         let at_least = if changes.len() >= crate::git::MAX_LOG_COMMITS {
@@ -11008,7 +11019,14 @@ mod tests {
         let repo_arg = repo.to_str().unwrap();
 
         let first = engine
-            .get_recent_changes(repo_arg, 7, response_budget::ListWindow::new(0, 20))
+            .get_recent_changes(
+                repo_arg,
+                7,
+                None,
+                None,
+                &[],
+                response_budget::ListWindow::new(0, 20),
+            )
             .await
             .unwrap();
         assert!(first.contains("Found 25 commits"), "output: {first}");
@@ -11017,14 +11035,28 @@ mod tests {
         assert!(first.contains("offset=20"), "output: {first}");
 
         let rest = engine
-            .get_recent_changes(repo_arg, 7, response_budget::ListWindow::new(20, 20))
+            .get_recent_changes(
+                repo_arg,
+                7,
+                None,
+                None,
+                &[],
+                response_budget::ListWindow::new(20, 20),
+            )
             .await
             .unwrap();
         assert_eq!(rest.matches("xyz step").count(), 5, "output: {rest}");
         assert!(!rest.contains("Showing"), "output: {rest}");
 
         let all = engine
-            .get_recent_changes(repo_arg, 7, response_budget::ListWindow::new(0, 0))
+            .get_recent_changes(
+                repo_arg,
+                7,
+                None,
+                None,
+                &[],
+                response_budget::ListWindow::new(0, 0),
+            )
             .await
             .unwrap();
         assert_eq!(all.matches("xyz step").count(), 25, "output: {all}");

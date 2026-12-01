@@ -335,16 +335,54 @@ impl GitRepo {
         Ok(commits)
     }
 
-    /// Get recent changes across entire repository
-    pub fn recent_changes(&self, days: u32) -> Result<Vec<FileCommit>> {
+    /// Get recent changes across entire repository. `since` (a date git
+    /// accepts) replaces `days`; `branch` is listed instead of HEAD; `paths`
+    /// keeps only commits touching them.
+    pub fn recent_changes(
+        &self,
+        days: u32,
+        since: Option<&str>,
+        branch: Option<&str>,
+        paths: &[String],
+    ) -> Result<Vec<FileCommit>> {
+        if let Some(since) = since {
+            Self::validate_input(since, "since")?;
+        }
+        for path in paths {
+            Self::validate_input(path, "path")?;
+        }
+        let revision = match branch {
+            Some(branch) => {
+                Self::validate_input(branch, "branch")?;
+                let commit = self.git_output(&[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{branch}^{{commit}}"),
+                ])?;
+                Some(commit.trim().to_string())
+            }
+            None => None,
+        };
+        let since = match since {
+            Some(since) => format!("--since={since}"),
+            None => format!("--since={} days ago", days),
+        };
+        let max_count = format!("--max-count={}", MAX_LOG_COMMITS);
+        let mut log_args = vec![
+            "log",
+            "--format=%H|%h|%an|%ae|%at|%s",
+            "--numstat",
+            &since,
+            &max_count,
+        ];
+        if let Some(revision) = &revision {
+            log_args.push(revision);
+        }
+        log_args.push("--");
+        log_args.extend(paths.iter().map(String::as_str));
         let output = Command::new("git")
-            .args([
-                "log",
-                "--format=%H|%h|%an|%ae|%at|%s",
-                "--numstat",
-                &format!("--since={} days ago", days),
-                &format!("--max-count={}", MAX_LOG_COMMITS),
-            ])
+            .args(&log_args)
             .current_dir(&self.root)
             .output()
             .context("Failed to run git log")?;
@@ -1824,7 +1862,7 @@ mod tests {
         }
 
         let repo = GitRepo::new(p).unwrap();
-        let changes = repo.recent_changes(3650).unwrap();
+        let changes = repo.recent_changes(3650, None, None, &[]).unwrap();
         assert_eq!(
             changes.len(),
             max_commits,
@@ -1969,6 +2007,54 @@ mod tests {
         assert!(tight.contains("+int v20_edited;"), "{tight}");
         assert!(!tight.contains(" int v17;"), "context not dropped: {tight}");
         assert!(wide.contains(" int v17;"), "{wide}");
+    }
+
+    /// Three commits on two files and two branches: each filter of
+    /// recent_changes drops the commits outside it.
+    #[test]
+    fn recent_changes_filters_by_paths_since_and_branch() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        run_git(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("xyz.c"), "int xyz_a;").unwrap();
+        run_git(p, &["add", "xyz.c"]);
+        run_git(p, &["commit", "-q", "-m", "add xyz"]);
+        std::fs::write(p.join("xyz_b.c"), "int xyz_b;").unwrap();
+        run_git(p, &["add", "xyz_b.c"]);
+        run_git(p, &["commit", "-q", "-m", "add xyz_b"]);
+        run_git(p, &["checkout", "-q", "-b", "xyz-side", "HEAD~1"]);
+        std::fs::write(p.join("xyz_c.c"), "int xyz_c;").unwrap();
+        run_git(p, &["add", "xyz_c.c"]);
+        run_git(p, &["commit", "-q", "-m", "add xyz_c"]);
+        run_git(p, &["checkout", "-q", "main"]);
+
+        let repo = GitRepo::new(p).unwrap();
+        let subjects = |changes: Vec<FileCommit>| -> Vec<String> {
+            changes.into_iter().map(|commit| commit.subject).collect()
+        };
+        let all = subjects(repo.recent_changes(7, None, None, &[]).unwrap());
+        assert_eq!(all, ["add xyz_b", "add xyz"]);
+
+        let paths = vec!["xyz_b.c".to_string()];
+        let by_path = subjects(repo.recent_changes(7, None, None, &paths).unwrap());
+        assert_eq!(by_path, ["add xyz_b"]);
+
+        let side = subjects(repo.recent_changes(7, None, Some("xyz-side"), &[]).unwrap());
+        assert_eq!(side, ["add xyz_c", "add xyz"]);
+
+        let future = repo
+            .recent_changes(7, Some("2030-01-01"), None, &[])
+            .unwrap();
+        assert!(future.is_empty(), "{future:?}");
+        let past = repo
+            .recent_changes(0, Some("2000-01-01"), None, &[])
+            .unwrap();
+        assert_eq!(past.len(), 2, "{past:?}");
+
+        assert!(repo.recent_changes(7, None, Some("-x"), &[]).is_err());
+        assert!(repo
+            .recent_changes(7, None, Some("no-such-branch"), &[])
+            .is_err());
     }
 
     /// A changed line deep inside a function: without function_context the
