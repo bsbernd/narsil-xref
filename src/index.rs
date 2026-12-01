@@ -105,6 +105,10 @@ const DEFINITION_BUILD_PROGRESS_FILES: usize = 10_000;
 /// return no diff at all.
 const MIN_COMMIT_DIFF_BYTES: usize = 4 * 1024;
 
+/// get_file without a line range answers a file longer than this with its
+/// symbol outline instead of the content, so a caller picks the range it needs.
+const GET_FILE_OUTLINE_MIN_LINES: usize = 400;
+
 /// Options for configuring the CodeIntelEngine
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -4800,6 +4804,7 @@ impl CodeIntelEngine {
         start_line: Option<usize>,
         end_line: Option<usize>,
         revision: Option<&str>,
+        full: bool,
     ) -> Result<String> {
         let repo_key = self.resolve_repo(repo)?;
         let repo_path = PathBuf::from(&repo_key);
@@ -4820,6 +4825,12 @@ impl CodeIntelEngine {
         };
 
         let lines: Vec<&str> = content.lines().collect();
+        let no_range = start_line.is_none() && end_line.is_none() && revision.is_none();
+        if no_range && !full && lines.len() > GET_FILE_OUTLINE_MIN_LINES {
+            if let Some(outline) = self.file_outline(&repo_key, path, lines.len()) {
+                return Ok(outline);
+            }
+        }
         let start = start_line.unwrap_or(1).saturating_sub(1);
         let end = end_line.unwrap_or(lines.len()).min(lines.len());
 
@@ -4892,6 +4903,32 @@ impl CodeIntelEngine {
         }
 
         Ok(output)
+    }
+
+    /// Lets a caller of get_file pick the range it needs from a large file:
+    /// the line count and the file's indexed symbols in file order. None when
+    /// the index holds no symbol for the file.
+    fn file_outline(&self, repo_key: &str, path: &str, line_count: usize) -> Option<String> {
+        let symbols = self.symbols.get(repo_key)?;
+        let mut file_symbols: Vec<_> = symbols.iter().filter(|s| s.file_path == path).collect();
+        if file_symbols.is_empty() {
+            return None;
+        }
+        file_symbols.sort_by_key(|symbol| symbol.start_line);
+
+        let mut output = format!(
+            "# {}\n\n{} lines; outline of its symbols:\n\n",
+            path, line_count
+        );
+        for symbol in file_symbols {
+            output.push_str(&format!(
+                "{:?} {} {}-{}\n",
+                symbol.kind, symbol.name, symbol.start_line, symbol.end_line
+            ));
+        }
+        output
+            .push_str("\nPass start_line/end_line for a range, or full=true for the whole file.\n");
+        Some(output)
     }
 
     pub async fn find_references(
@@ -12097,7 +12134,14 @@ similarity index 90%
             .await
             .unwrap();
         let out = engine
-            .get_file(repo.to_str().unwrap(), "big.c", Some(1), Some(5000), None)
+            .get_file(
+                repo.to_str().unwrap(),
+                "big.c",
+                Some(1),
+                Some(5000),
+                None,
+                false,
+            )
             .await
             .unwrap();
 
@@ -12137,7 +12181,7 @@ similarity index 90%
         let repo = repo.to_str().unwrap();
 
         let past_eof = engine
-            .get_file(repo, "short.c", Some(99000), Some(99010), None)
+            .get_file(repo, "short.c", Some(99000), Some(99010), None, false)
             .await
             .unwrap_err()
             .to_string();
@@ -12147,7 +12191,7 @@ similarity index 90%
         );
 
         let reversed = engine
-            .get_file(repo, "short.c", Some(3), Some(1), None)
+            .get_file(repo, "short.c", Some(3), Some(1), None, false)
             .await
             .unwrap_err()
             .to_string();
@@ -12158,10 +12202,60 @@ similarity index 90%
 
         // The bounds a short file does satisfy still answer.
         let clamped = engine
-            .get_file(repo, "short.c", Some(2), Some(99), None)
+            .get_file(repo, "short.c", Some(2), Some(99), None, false)
             .await
             .unwrap();
         assert!(clamped.contains("Lines 2-3 of 3"), "{clamped}");
+    }
+
+    /// A long file read without a line range answers with its symbol outline,
+    /// so the caller asks for the range it needs instead of the whole file.
+    #[tokio::test]
+    async fn get_file_returns_an_outline_for_a_long_file() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let mut long_file = String::from("int xyz_fn(int a)\n{\n\treturn a;\n}\n");
+        for n in 5..=496 {
+            long_file.push_str(&format!("/* filler {} */\n", n));
+        }
+        long_file.push_str("int xyz_other(int b)\n{\n\treturn b;\n}\n");
+        write_file(&repo.join("xyz.c"), &long_file);
+        write_file(
+            &repo.join("short.c"),
+            "int xyz_short(void)\n{\n\treturn 0;\n}\n",
+        );
+
+        let engine = CodeIntelEngine::new(temp.path().join("index"), vec![repo.clone()])
+            .await
+            .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let outline = engine
+            .get_file(&repo_key, "xyz.c", None, None, None, false)
+            .await
+            .unwrap();
+        assert!(outline.contains("500 lines"), "{outline}");
+        assert!(outline.contains("Function xyz_fn 1-4"), "{outline}");
+        assert!(outline.contains("Function xyz_other 497-500"), "{outline}");
+        assert!(outline.contains("full=true"), "{outline}");
+        assert!(
+            !outline.contains("filler"),
+            "outline must not carry the content: {outline}"
+        );
+
+        let full = engine
+            .get_file(&repo_key, "xyz.c", None, None, None, true)
+            .await
+            .unwrap();
+        assert!(full.contains("filler 250"), "{full}");
+
+        let short = engine
+            .get_file(&repo_key, "short.c", None, None, None, false)
+            .await
+            .unwrap();
+        assert!(short.contains("return 0;"), "{short}");
     }
 
     /// The lease is what a query consults to decide between answering and

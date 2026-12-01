@@ -174,7 +174,8 @@ lazy_static! {
                     "path": {"type": "string", "description": "File path relative to repository root"},
                     "start_line": {"type": "integer", "description": "Start line (1-indexed, optional)"},
                     "end_line": {"type": "integer", "description": "End line (inclusive, optional)"},
-                    "revision": {"type": "string", "description": "Branch, tag or commit to read the file at (default: working tree; requires --git)"}
+                    "revision": {"type": "string", "description": "Branch, tag or commit to read the file at (default: working tree; requires --git)"},
+                    "full": {"type": "boolean", "description": "Return the whole file even when it is long (default: false: a long file without start_line/end_line returns its symbol outline)"}
                 },
                 "required": ["repo", "path"]
             }),
