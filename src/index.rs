@@ -4478,9 +4478,12 @@ impl CodeIntelEngine {
                 .get_hover(&language, &file_path, symbol.start_line as u32, 0)
                 .await
             {
-                output.push_str("\n## Type Information (LSP enhanced)\n\n");
-                output.push_str(&crate::lsp::hover_to_markdown(&hover));
-                output.push('\n');
+                let hover_text = crate::lsp::hover_to_markdown(&hover);
+                if !hover_hides_type_body(&symbol.kind, &hover_text) {
+                    output.push_str("\n## Type Information (LSP enhanced)\n\n");
+                    output.push_str(&hover_text);
+                    output.push('\n');
+                }
             }
         }
         for (i, line) in lines[start..end].iter().enumerate() {
@@ -10335,6 +10338,16 @@ fn degraded_note(call_graph: &CallGraph) -> String {
     }
 }
 
+/// True when the hover of a type shows an empty `{ }` body: a C language
+/// server can print it for a struct that has fields.
+fn hover_hides_type_body(kind: &SymbolKind, hover_text: &str) -> bool {
+    kind.is_data_structure()
+        && hover_text
+            .split('{')
+            .skip(1)
+            .any(|after_brace| after_brace.trim_start().starts_with('}'))
+}
+
 /// Note naming every other real (body-having) definition of a symbol name,
 /// so a caller who only sees get_symbol_definition's rank-picked winner
 /// still learns a stub or an alternate implementation exists elsewhere
@@ -10961,6 +10974,23 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn test_hover_with_empty_struct_body_is_left_out() {
+        let empty_body = "struct widget\n\nSize: 16 bytes\n\nstruct widget\n{\n}";
+        let full_body = "struct widget\n{\n    int count;\n}";
+
+        assert!(hover_hides_type_body(&SymbolKind::Struct, empty_body));
+        assert!(hover_hides_type_body(
+            &SymbolKind::Struct,
+            "struct widget { }"
+        ));
+        assert!(!hover_hides_type_body(&SymbolKind::Struct, full_body));
+        assert!(!hover_hides_type_body(
+            &SymbolKind::Function,
+            "int f(int x = {})"
+        ));
     }
 
     /// Run a git command in `dir`, asserting success. gpg signing is disabled
