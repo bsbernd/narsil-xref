@@ -1051,6 +1051,45 @@ fn test_stdio_delegates_to_sse_url() -> Result<()> {
     Ok(())
 }
 
+/// A server in the same servers.json and in --sse-url, with --no-sse-discovery.
+#[test]
+fn test_stdio_no_sse_discovery_builds_local_index() -> Result<()> {
+    let xdg = TempDir::new()?;
+    let repo = TempDir::new()?;
+    let repo_path = repo.path().canonicalize()?;
+    let port = ephemeral_port()?;
+
+    let mut server = spawn_sse_on_port(port, &repo_path, xdg.path())?;
+    wait_until_mcp_ready(port)?;
+
+    let sse_url = format!("http://127.0.0.1:{}", port);
+    let proxy = StdioProxy::spawn_with_args(
+        &repo_path,
+        xdg.path(),
+        &["--sse-url", &sse_url, "--no-sse-discovery"],
+    )?;
+    let lines = proxy.stderr_lines_until("building local index", STARTUP_TIMEOUT, Duration::ZERO);
+    drop(proxy);
+    let _ = server.kill();
+    let _ = server.wait();
+
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("delegating stdio to")),
+        "stdio process delegated despite --no-sse-discovery: {:#?}",
+        lines
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("building local index")),
+        "stdio process did not build a local index: {:#?}",
+        lines
+    );
+    Ok(())
+}
+
 /// The --sse-url ping starts a socket-activated server that already has the
 /// repo; asking it to adopt the repo would redo the repo's index pass.
 #[test]

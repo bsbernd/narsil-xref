@@ -212,6 +212,11 @@ struct ServerArgs {
     #[arg(long, env = "NARSIL_SSE_URL")]
     sse_url: Option<String>,
 
+    /// Stdio only: build a local index even when servers.json or `sse_url`
+    /// names an SSE server to delegate to.
+    #[arg(long)]
+    no_sse_discovery: bool,
+
     /// Expose only these tool groups in tools/list. Example: --expose code,git
     ///
     /// Comma-separated and composable; repo-addressing tools are always
@@ -468,7 +473,9 @@ async fn main() -> Result<()> {
     // engine construction entirely. The probe is a single MCP `ping`;
     // anything that fails (no registry file, no matching repos, transport
     // error) falls through to the normal local-index path.
-    if matches!(server_args.transport, Transport::Stdio) {
+    if matches!(server_args.transport, Transport::Stdio) && server_args.no_sse_discovery {
+        info!("SSE discovery: off (--no-sse-discovery), building local index");
+    } else if matches!(server_args.transport, Transport::Stdio) {
         // --discovery-retry-secs (default 0, i.e. one probe) bounds how long
         // this process waits out the race against its SSE counterpart
         // starting moments later — see find_server_for_repos_with_retry.
