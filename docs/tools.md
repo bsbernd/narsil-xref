@@ -34,7 +34,8 @@ the invocation comes from an editor plugin. First match wins:
 The last one is the machine-wide default. Note that a stdio instance which
 delegates to a running SSE daemon (see `--transport sse`) serves the
 **daemon's** tool list — its own `--expose` cannot apply, and it says so in a
-warning.
+warning. `--no-sse-discovery` turns the delegation off: the stdio instance
+builds its own index and serves its own `--expose` list.
 
 ### What `--expose` does and does not do
 
