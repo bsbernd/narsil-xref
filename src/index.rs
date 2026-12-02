@@ -2443,6 +2443,10 @@ impl CodeIntelEngine {
             }
         }
 
+        // Freeing the parse trees of a large repo takes seconds, and the
+        // caller holds the index update lease until index_repo() returns.
+        tokio::task::spawn_blocking(move || drop(trees_for_callgraph));
+
         // Phases 5/6: augment the C/C++ call graph from LSP callHierarchy and
         // gtags references. The baseline graph built above provides the nodes
         // merge_edges folds edges onto. A fingerprint-matching repo replays the
