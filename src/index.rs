@@ -3457,9 +3457,14 @@ impl CodeIntelEngine {
     /// subdirectory of `root`; resolving it to `root`'s index would silently
     /// answer from the wrong checkout's files.
     fn crosses_git_boundary(root: &Path, target: &Path) -> bool {
+        // A submodule's sources are part of `root`'s index.
+        let submodules = submodule_paths(root);
         let mut current = target;
         while current != root {
-            if current.join(".git").exists() {
+            let is_submodule = current
+                .strip_prefix(root)
+                .is_ok_and(|relative| submodules.iter().any(|sub| Path::new(sub) == relative));
+            if current.join(".git").exists() && !is_submodule {
                 return true;
             }
             match current.parent() {
@@ -3541,35 +3546,17 @@ impl CodeIntelEngine {
             .canonicalize()
             .with_context(|| format!("Failed to canonicalize repo path '{}'", input))?;
 
-        // Match against indexed repos: exact, or a subdirectory of one.
-        for entry in self.repos.iter() {
-            let stored = &entry.value().path;
-            let stored_canonical = match stored.canonicalize() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if Self::path_matches_repo_root(&stored_canonical, &canonical_input) {
-                return Ok(stored_canonical.to_string_lossy().into_owned());
-            }
+        // Match against indexed repos: exact, or a subdirectory of one. The
+        // deepest root wins, since a submodule registered on its own also matches its parent.
+        let deepest_root = self
+            .indexed_repo_paths()
+            .into_iter()
+            .filter(|root| Self::path_matches_repo_root(root, &canonical_input))
+            .max_by_key(|root| root.components().count());
+        match deepest_root {
+            Some(root) => Ok(root.to_string_lossy().into_owned()),
+            None => Err(self.repo_not_found_error(input)),
         }
-
-        // Fall back to the configured repo paths (set synchronously at
-        // construction) for a repo that hasn't reached the front of
-        // complete_initialization()'s indexing loop yet — self.repos above is
-        // only populated once that repo's (potentially slow) index_repo() call
-        // finishes. Without this, a request landing during startup gets a
-        // misleading "repo not found" for a repo that IS configured.
-        for repo_path in &self.registered_repo_paths() {
-            let stored_canonical = match repo_path.canonicalize() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if Self::path_matches_repo_root(&stored_canonical, &canonical_input) {
-                return Ok(stored_canonical.to_string_lossy().into_owned());
-            }
-        }
-
-        Err(self.repo_not_found_error(input))
     }
 
     /// The key of the indexed repository `alias` (`<repo>@<branch>`) names:
@@ -12016,6 +12003,36 @@ similarity index 90%
         assert_eq!(
             engine.resolve_repo("").unwrap(),
             canonical_repo_key(&repo).unwrap()
+        );
+    }
+
+    /// Regression: a submodule path answered "Repository not found" although
+    /// the parent repo's index holds the submodule's sources.
+    #[tokio::test]
+    async fn resolve_repo_maps_a_submodule_to_its_parent_repo() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let submodule = repo.join("xyz_sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(
+            &repo.join(".gitmodules"),
+            "[submodule \"xyz_sub\"]\n\tpath = xyz_sub\n\turl = ../xyz_sub\n",
+        );
+        write_file(&submodule.join(".git"), "gitdir: ../.git/modules/xyz_sub\n");
+        let engine = CodeIntelEngine::new(temp.path().join("index"), vec![repo.clone()])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            engine.resolve_repo(&submodule.to_string_lossy()).unwrap(),
+            canonical_repo_key(&repo).unwrap()
+        );
+        let submodule_key = engine
+            .register_unknown_repo(&submodule.to_string_lossy())
+            .unwrap();
+        assert_eq!(
+            engine.resolve_repo(&submodule.to_string_lossy()).unwrap(),
+            submodule_key
         );
     }
 
