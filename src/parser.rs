@@ -763,6 +763,9 @@ fn parse_source(parser: &mut Parser, language_name: &str, content: &str) -> Resu
         return Ok(tree);
     }
     let groups = preprocessor_groups(content);
+    if groups.is_empty() {
+        return Ok(tree);
+    }
     let Some(first_branch_tree) = parser.parse(keep_first_branches(content, &groups), None) else {
         return Ok(tree);
     };
@@ -776,6 +779,9 @@ fn parse_source(parser: &mut Parser, language_name: &str, content: &str) -> Resu
             })
         })
         .collect();
+    if broken_groups.is_empty() {
+        return Ok(tree);
+    }
     let Some(repaired_tree) = parser.parse(keep_first_branches(content, &broken_groups), None)
     else {
         return Ok(tree);
