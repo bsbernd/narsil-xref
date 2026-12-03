@@ -10,7 +10,7 @@ use narsil_xref::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn, Level};
+use tracing::{debug, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 mod byte_size;
@@ -337,8 +337,18 @@ struct ServerArgs {
     unlisted_repo_settings: config::schema::RepoEntrySettings,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Runs narsil-xref and lets the process exit while a thread still waits for stdin.
+///
+/// tokio::io::stdin() reads in a blocking thread. Dropping the runtime waits for that
+/// read, so a stdio server stopped by SIGTERM would hang until its stdin closes.
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run_narsil());
+    runtime.shutdown_background();
+    result
+}
+
+async fn run_narsil() -> Result<()> {
     // SAFETY: no tree-sitter object exists before the first statement of main.
     #[cfg(target_env = "musl")]
     unsafe {
@@ -902,6 +912,7 @@ async fn wait_for_terminate_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     match signal(SignalKind::terminate()) {
         Ok(mut term) => {
+            debug!("SIGTERM handler installed");
             term.recv().await;
         }
         Err(e) => {
