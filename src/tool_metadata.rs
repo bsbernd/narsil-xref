@@ -776,7 +776,7 @@ lazy_static! {
                     "paths": {"type": "array", "items": {"type": "string"}, "description": "Only commits that touch these repo-relative paths or directories (git log -- <paths>); deleted paths work"},
                     "query": {"type": "string", "description": "Only commits whose diff adds or removes this text. Lists newest first without a total count, since counting diffs the whole range"},
                     "mode": {"type": "string", "enum": ["text", "regex"], "description": "How query matches: text (default) = literal string whose occurrence count changes (git log -S); regex = added or removed line matching the regex (git log -G)"},
-                    "message": {"type": "string", "description": "Only commits whose message matches this case-sensitive regex (git log --grep)"},
+                    "message": {"type": "string", "description": "Only commits whose message matches this case-sensitive extended regex (git log --grep --extended-regexp)"},
                     "include_body": {"type": "boolean", "description": "Include commit bodies (default: false)"},
                     "limit": {"type": "integer", "minimum": 0, "description": "Maximum commits to return (default: 50; 0 = all)"},
                     "offset": {"type": "integer", "minimum": 0, "description": "Index of the first commit to list, oldest first (newest first with query) (default: 0)"}

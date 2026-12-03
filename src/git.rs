@@ -528,6 +528,7 @@ impl GitRepo {
             None => {}
         }
         if let Some(message) = filter.message {
+            filter_args.push("--extended-regexp".to_string());
             filter_args.push(format!("--grep={message}"));
         }
         let mut result = CommitRange {
@@ -1714,6 +1715,39 @@ mod tests {
             output.contains("1 shown, more may exist. Next page: get_commit_range(offset=1)"),
             "{output}"
         );
+    }
+
+    /// A message filter with an alternation matches commits of either branch.
+    #[test]
+    fn commit_range_message_filter_is_extended_regex() {
+        use crate::response_budget::ListWindow;
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path();
+        run_git(path, &["init", "-q"]);
+        for (file, subject) in [
+            ("xyz_a.c", "add alpha"),
+            ("xyz_b.c", "add beta"),
+            ("xyz_c.c", "add gamma"),
+        ] {
+            std::fs::write(path.join(file), "int xyz;\n").unwrap();
+            run_git(path, &["add", file]);
+            run_git(path, &["commit", "-q", "-m", subject]);
+        }
+        let git = GitRepo::new(path).unwrap();
+        let filter = CommitFilter {
+            message: Some("alpha|beta"),
+            ..Default::default()
+        };
+        let range = git
+            .commit_range(None, "HEAD", &filter, false, ListWindow::new(0, 0))
+            .unwrap();
+        let subjects: Vec<String> = range
+            .commits
+            .into_iter()
+            .map(|commit| commit.subject)
+            .collect();
+        assert_eq!(subjects, ["add alpha", "add beta"]);
     }
 
     /// A submodule's file is absent from the superproject's HEAD, so blame and
