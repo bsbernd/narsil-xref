@@ -197,15 +197,21 @@ impl SearchIndex {
 
         // Build inverted index from term_freq, preserving per-occurrence multiplicity
         for (token, &count) in &doc.term_freq {
-            let entries = self.inverted_index.entry(token.clone()).or_default();
-            for _ in 0..count {
-                entries.push(doc_idx);
+            if let Some(entries) = self.inverted_index.get_mut(token) {
+                entries.extend(std::iter::repeat_n(doc_idx, count));
+            } else {
+                self.inverted_index
+                    .insert(token.clone(), vec![doc_idx; count]);
             }
         }
 
         // Update document frequencies (one per unique term per document)
         for token in doc.term_freq.keys() {
-            *self.doc_freq.entry(token.clone()).or_default() += 1;
+            if let Some(freq) = self.doc_freq.get_mut(token) {
+                *freq += 1;
+            } else {
+                self.doc_freq.insert(token.clone(), 1);
+            }
         }
 
         self.total_tokens += doc.doc_len;
