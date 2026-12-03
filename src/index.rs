@@ -10956,19 +10956,32 @@ fn render_provenance(
 /// lines are retained in `line_conflicts`. A symbol no prior backend saw is
 /// inserted standalone (genuine overloads stay separate).
 fn merge_symbols(existing: &mut Vec<Symbol>, incoming: Vec<Symbol>, source: SourceSet) {
+    // A scan of `existing` per incoming symbol is quadratic in the symbols of a file.
+    let mut by_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (index, sym) in existing.iter().enumerate() {
+        by_name
+            .entry((sym.name.clone(), sym.file_path.clone()))
+            .or_default()
+            .push(index);
+    }
     for inc in incoming {
-        let best = existing
-            .iter_mut()
-            .filter(|sym| sym.name == inc.name && sym.file_path == inc.file_path)
-            .filter(|sym| sym.start_line.abs_diff(inc.start_line) <= SYMBOL_MATCH_WINDOW)
-            .min_by_key(|sym| sym.start_line.abs_diff(inc.start_line));
+        let key = (inc.name.clone(), inc.file_path.clone());
+        let candidates = by_name.entry(key).or_default();
+        let best = candidates
+            .iter()
+            .copied()
+            .filter(|&index| {
+                existing[index].start_line.abs_diff(inc.start_line) <= SYMBOL_MATCH_WINDOW
+            })
+            .min_by_key(|&index| existing[index].start_line.abs_diff(inc.start_line));
 
         match best {
-            Some(sym) => fold_symbol(sym, inc, source),
+            Some(index) => fold_symbol(&mut existing[index], inc, source),
             None => {
                 let mut sym = inc;
                 sym.confirmed_by = source;
                 sym.line_conflicts = Vec::new();
+                candidates.push(existing.len());
                 existing.push(sym);
             }
         }
