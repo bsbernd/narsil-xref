@@ -5785,6 +5785,23 @@ impl CodeIntelEngine {
             })
             .unwrap_or_default();
 
+        // Same threshold as the first index pass, which indexes every source
+        // when the manifest is missing or covers too few of them.
+        let covered = indexed
+            .iter()
+            .filter(|rel| compiled.contains(&canon_repo.join(rel)))
+            .count();
+        if covered * 100 < indexed.len() * self.compile_commands_min_coverage_pct(repo_path) {
+            warn!(
+                "compile_commands.json covers only {}/{} indexed C sources of {}; \
+                 keeping them indexed",
+                covered,
+                indexed.len(),
+                repo_name
+            );
+            return 0;
+        }
+
         let mut upserts: Vec<FileMetadata> = Vec::new();
         let mut deletes: Vec<PathBuf> = Vec::new();
 
@@ -13699,6 +13716,68 @@ similarity index 90%
             !output.contains("compile_commands.json"),
             "a listed file must not carry the exclusion note:\n{output}"
         );
+    }
+
+    #[tokio::test]
+    async fn deleted_compile_commands_keeps_c_sources_indexed() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let names = ["a.c", "b.c", "c.c", "d.c", "e.c"];
+        for name in names {
+            write_file(
+                &repo.join(name),
+                &format!(
+                    "int {}(struct widget *w) {{ return w->widget_count; }}\n",
+                    name.replace('.', "_")
+                ),
+            );
+        }
+        let entries: Vec<String> = names
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"directory": "{}", "command": "cc -c {}", "file": "{}"}}"#,
+                    repo.display(),
+                    name,
+                    repo.join(name).canonicalize().unwrap().display()
+                )
+            })
+            .collect();
+        let cdb = repo.join("compile_commands.json");
+        write_file(&cdb, &format!("[{}]", entries.join(",")));
+
+        let engine = CodeIntelEngine::with_options(
+            tmp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                use_compile_commands: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+        let output = engine
+            .find_symbol_usages(&repo_key, "widget_count", true, None)
+            .await
+            .unwrap();
+        assert!(output.contains("a.c"), "a.c not indexed:\n{output}");
+
+        std::fs::remove_file(&cdb).unwrap();
+        let deleted = crate::persist::FileChange {
+            path: repo.canonicalize().unwrap().join("compile_commands.json"),
+            change_type: crate::persist::ChangeType::Deleted,
+        };
+        engine.process_file_changes(&[deleted]).await.unwrap();
+
+        let output = engine
+            .find_symbol_usages(&repo_key, "widget_count", true, None)
+            .await
+            .unwrap();
+        for name in names {
+            assert!(output.contains(name), "{name} lost its usage:\n{output}");
+        }
     }
 
     #[tokio::test]
