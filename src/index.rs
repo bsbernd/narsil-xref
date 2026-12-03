@@ -1059,6 +1059,11 @@ impl CodeIntelEngine {
                 "Indexed {}/{} repositories: {}",
                 done_repos, total_repos, repo_name
             );
+
+            // Dropping the leases put the first query waiting on this repo in
+            // this worker's LIFO slot, which no other worker steals. The next
+            // index_repo() blocks this worker for seconds without awaiting.
+            tokio::task::yield_now().await;
         }
 
         // Persist the freshly-built index so subsequent startups skip embedding
