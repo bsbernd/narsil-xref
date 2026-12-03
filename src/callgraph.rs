@@ -871,11 +871,19 @@ impl CallGraph {
                 }
             }
 
-            // Check for call expressions
+            // Check for call expressions. In `T MACRO(X) name(void)` the call
+            // `name(void)` is the function's own name, not a call.
+            let names_function = node
+                .parent()
+                .filter(|parent| parent.kind() == "function_declarator")
+                .and_then(|declarator| declarator.child_by_field_name("declarator"))
+                .map(|declared| crate::parser::name_after_macro_call(declared, source))
+                .is_some_and(|name| Some(name) == node.child_by_field_name("function"));
             if matches!(
                 kind,
                 "call_expression" | "call" | "method_call_expression" | "invocation_expression"
-            ) {
+            ) && !names_function
+            {
                 if let Some(ref caller_key) = current_function {
                     if let Some(edge) = self.extract_call_edge(node, source, path) {
                         // Resolve callee with scope hint for disambiguation
@@ -2060,11 +2068,12 @@ fn extract_function_name(node: Node, source: &[u8]) -> Option<String> {
         let child = cursor.node();
         let kind = child.kind();
 
-        if kind == "identifier"
-            || kind == "name"
-            || kind == "field_identifier"
-            || kind == "property_identifier"
-        {
+        if kind == "identifier" {
+            let name = crate::parser::name_after_macro_call(child, source);
+            return name.utf8_text(source).ok().map(|s| s.to_string());
+        }
+
+        if kind == "name" || kind == "field_identifier" || kind == "property_identifier" {
             return child.utf8_text(source).ok().map(|s| s.to_string());
         }
 
@@ -2120,6 +2129,27 @@ mod tests {
         let graph = CallGraph::new();
         assert_eq!(graph.nodes.len(), 0);
         assert_eq!(graph.file_functions.len(), 0);
+    }
+
+    #[test]
+    fn function_after_macro_call_owns_its_calls() {
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        let content = "static void XYZ_CTOR(XYZ_PRIO) xyz_init(void)\n{\n\txyz_setup();\n}\n\
+                       void xyz_lock(void) XYZ_ATTR(1)\n{\n\txyz_setup();\n}\n";
+        let tree = parser
+            .parse_to_tree(std::path::Path::new("ctor.c"), content)
+            .unwrap();
+        graph
+            .build_from_files(&[("ctor.c".to_string(), content.to_string(), tree)])
+            .unwrap();
+
+        assert!(graph.find_function("XYZ_CTOR").is_none());
+        let callees = graph.get_callees("xyz_init");
+        assert_eq!(callees.len(), 1);
+        assert!(callees[0].target.ends_with("xyz_setup"));
+        assert!(graph.get_callers("xyz_init").is_empty());
+        assert_eq!(graph.get_callees("xyz_lock").len(), 2);
     }
 
     #[test]
