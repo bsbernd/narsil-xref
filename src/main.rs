@@ -1,7 +1,7 @@
 #![recursion_limit = "256"]
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser as ClapParser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser as ClapParser, Subcommand, ValueEnum};
 use narsil_xref::lsp::CxxLspBackend;
 use narsil_xref::{
     call_cli, config, http_server, index, lsp, mcp, persist, pid_status, repo, sse_discovery,
@@ -358,6 +358,9 @@ async fn run_narsil() -> Result<()> {
         narsil_xref::route_tree_sitter_allocations_to_mimalloc();
     }
 
+    if std::env::args_os().len() == 1 {
+        return Ok(Args::command().print_help()?);
+    }
     let args = Args::parse();
 
     // Handle subcommands (config, tools)
