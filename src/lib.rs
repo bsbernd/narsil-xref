@@ -56,6 +56,8 @@ pub mod validation;
 
 // Native-only modules (require tokio, lsp, etc.)
 #[cfg(feature = "native")]
+pub mod call_cli;
+#[cfg(feature = "native")]
 pub mod git;
 #[cfg(feature = "native")]
 pub mod gtags;
