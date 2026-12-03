@@ -2720,9 +2720,15 @@ impl CodeIntelEngine {
             repo_path
         );
 
+        let has_definition_map = self
+            .index_store
+            .as_ref()
+            .is_some_and(|store| store.definition_stats(repo_path).is_some());
+
         // gtags indexes the whole repo regardless of --index-filter, so it can
-        // name the file holding a definition the filter dropped.
-        if !unresolved.is_empty() {
+        // name the file holding a definition the filter dropped. With a
+        // definition map, `global` adds nothing and fails on long name batches.
+        if !unresolved.is_empty() && !has_definition_map {
             if let Some(gtags) = &self.gtags_manager {
                 if self.gtags_repo_enabled(repo_path) {
                     let gtags_start = std::time::Instant::now();
