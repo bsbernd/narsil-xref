@@ -4,8 +4,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser as ClapParser, Subcommand, ValueEnum};
 use narsil_xref::lsp::CxxLspBackend;
 use narsil_xref::{
-    config, http_server, index, lsp, mcp, persist, pid_status, repo, sse_discovery, stats_cli,
-    stdio_proxy, streaming,
+    call_cli, config, http_server, index, lsp, mcp, persist, pid_status, repo, sse_discovery,
+    stats_cli, stdio_proxy, streaming,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,6 +54,9 @@ enum Commands {
 
     /// Show accumulated performance stats (without starting the server).
     Stats(stats_cli::StatsArgs),
+
+    /// Call an MCP tool on the running server: call TOOL key=value ...
+    Call(call_cli::CallArgs),
 }
 
 #[derive(ClapParser, Debug)]
@@ -364,6 +367,7 @@ async fn run_narsil() -> Result<()> {
             Commands::Config(config_cmd) => config::handle_config_command(config_cmd).await,
             Commands::Tools(tools_cmd) => config::handle_tools_command(tools_cmd),
             Commands::Stats(stats_args) => stats_cli::handle_stats_command(stats_args),
+            Commands::Call(call_args) => call_cli::handle_call_command(call_args).await,
         };
     }
 
