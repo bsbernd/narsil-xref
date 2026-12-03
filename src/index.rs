@@ -513,6 +513,8 @@ pub struct CodeIntelEngine {
     query_cache: Arc<QueryCache>,
     /// Tracks whether background initialization has completed
     initialization_complete: AtomicBool,
+    /// Repos whose pass in complete_initialization() has finished, so their call graph is built
+    startup_pass_done: dashmap::DashSet<String>,
     /// Number of repositories that have been fully indexed
     indexed_repos_count: AtomicUsize,
     /// RSS after the last full index pass, reindex or forget_repo; 0 before the
@@ -751,6 +753,7 @@ impl CodeIntelEngine {
             analysis_cache,
             query_cache,
             initialization_complete: AtomicBool::new(false),
+            startup_pass_done: dashmap::DashSet::new(),
             indexed_repos_count: AtomicUsize::new(0),
             memory_baseline: AtomicUsize::new(0),
             total_repos_count: AtomicUsize::new(total_repos),
@@ -1006,6 +1009,7 @@ impl CodeIntelEngine {
             } else {
                 warn!("Repository path does not exist: {:?}", repo_path);
             }
+            self.startup_pass_done.insert(repo_name.clone());
             done_repos += 1;
             info!(
                 "Indexed {}/{} repositories: {}",
@@ -1071,6 +1075,11 @@ impl CodeIntelEngine {
     /// Check if background initialization has completed
     pub fn is_fully_initialized(&self) -> bool {
         self.initialization_complete.load(Ordering::Acquire)
+    }
+
+    /// Whether call-graph queries on `repo_key` can answer from a built graph.
+    fn call_graph_ready(&self, repo_key: &str) -> bool {
+        self.is_fully_initialized() || self.startup_pass_done.contains(repo_key)
     }
 
     /// Get detailed initialization status
@@ -7526,7 +7535,7 @@ impl CodeIntelEngine {
 
         let repo = self.resolve_repo(repo)?;
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -7648,7 +7657,7 @@ impl CodeIntelEngine {
             ));
         }
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -7878,7 +7887,7 @@ impl CodeIntelEngine {
             ));
         }
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -7975,7 +7984,7 @@ impl CodeIntelEngine {
     pub async fn find_call_path(&self, repo: &str, from: &str, to: &str) -> Result<String> {
         let repo = self.resolve_repo(repo)?;
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -8014,7 +8023,7 @@ impl CodeIntelEngine {
     pub async fn get_complexity(&self, repo: &str, function: &str) -> Result<String> {
         let repo = self.resolve_repo(repo)?;
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -8083,7 +8092,7 @@ impl CodeIntelEngine {
         let exclude_tests = exclude_tests.unwrap_or(false);
         let repo = self.resolve_repo(repo)?;
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -12842,6 +12851,60 @@ similarity index 90%
             history.contains("add lib.rs"),
             "history of the adopted repo: {history}"
         );
+    }
+
+    #[tokio::test]
+    async fn callers_answer_once_the_asked_repo_finished_its_startup_pass() {
+        let temp = TempDir::new().unwrap();
+        let indexed = temp.path().join("indexed");
+        let waiting = temp.path().join("waiting");
+        for repo in [&indexed, &waiting] {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            write_file(
+                &repo.join("lib.rs"),
+                "pub fn target() {}\npub fn caller() { target(); }\n",
+            );
+        }
+        let engine = Arc::new(
+            CodeIntelEngine::with_options(
+                temp.path().join("index"),
+                vec![indexed.clone(), waiting.clone()],
+                EngineOptions {
+                    call_graph_enabled: true,
+                    ..EngineOptions::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let indexed_key = engine.resolve_repo(indexed.to_str().unwrap()).unwrap();
+        let waiting_key = engine.resolve_repo(waiting.to_str().unwrap()).unwrap();
+
+        // The query lease keeps complete_initialization() waiting before the second repo.
+        let lease = engine.try_query_lease(&waiting_key).await.unwrap();
+        let initialization = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.complete_initialization().await }
+        });
+        let callers = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let window = response_budget::ListWindow::new(0, 0);
+                let answer = engine
+                    .get_callers(&indexed_key, "target", false, 1, None, window)
+                    .await;
+                if let Ok(callers) = answer {
+                    return callers;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("get_callers refused a repo whose startup pass had finished");
+        assert!(callers.contains("caller"), "{callers}");
+        assert!(!engine.is_fully_initialized());
+
+        drop(lease);
+        initialization.await.unwrap().unwrap();
     }
 
     #[tokio::test]
