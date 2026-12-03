@@ -40,6 +40,7 @@ impl TestMcpServer {
         let mut process = Command::new(binary_path)
             .arg("--repos")
             .arg(repos_arg)
+            .arg("--no-sse-discovery")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
