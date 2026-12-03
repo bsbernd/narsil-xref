@@ -5,6 +5,7 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::process::Command;
 
@@ -335,16 +336,54 @@ impl GitRepo {
         Ok(commits)
     }
 
-    /// Get recent changes across entire repository
-    pub fn recent_changes(&self, days: u32) -> Result<Vec<FileCommit>> {
+    /// Get recent changes across entire repository. `since` (a date git
+    /// accepts) replaces `days`; `branch` is listed instead of HEAD; `paths`
+    /// keeps only commits touching them.
+    pub fn recent_changes(
+        &self,
+        days: u32,
+        since: Option<&str>,
+        branch: Option<&str>,
+        paths: &[String],
+    ) -> Result<Vec<FileCommit>> {
+        if let Some(since) = since {
+            Self::validate_input(since, "since")?;
+        }
+        for path in paths {
+            Self::validate_input(path, "path")?;
+        }
+        let revision = match branch {
+            Some(branch) => {
+                Self::validate_input(branch, "branch")?;
+                let commit = self.git_output(&[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{branch}^{{commit}}"),
+                ])?;
+                Some(commit.trim().to_string())
+            }
+            None => None,
+        };
+        let since = match since {
+            Some(since) => format!("--since={since}"),
+            None => format!("--since={} days ago", days),
+        };
+        let max_count = format!("--max-count={}", MAX_LOG_COMMITS);
+        let mut log_args = vec![
+            "log",
+            "--format=%H|%h|%an|%ae|%at|%s",
+            "--numstat",
+            &since,
+            &max_count,
+        ];
+        if let Some(revision) = &revision {
+            log_args.push(revision);
+        }
+        log_args.push("--");
+        log_args.extend(paths.iter().map(String::as_str));
         let output = Command::new("git")
-            .args([
-                "log",
-                "--format=%H|%h|%an|%ae|%at|%s",
-                "--numstat",
-                &format!("--since={} days ago", days),
-                &format!("--max-count={}", MAX_LOG_COMMITS),
-            ])
+            .args(&log_args)
             .current_dir(&self.root)
             .output()
             .context("Failed to run git log")?;
@@ -489,6 +528,7 @@ impl GitRepo {
             None => {}
         }
         if let Some(message) = filter.message {
+            filter_args.push("--extended-regexp".to_string());
             filter_args.push(format!("--grep={message}"));
         }
         let mut result = CommitRange {
@@ -689,6 +729,7 @@ impl GitRepo {
         base: Option<&str>,
         file_path: Option<&str>,
         context_lines: Option<usize>,
+        function_context: bool,
     ) -> Result<String> {
         Self::validate_input(commit, "commit")?;
         if let Some(base) = base {
@@ -714,6 +755,9 @@ impl GitRepo {
             };
             if let Some(flag) = &unified {
                 args.push(flag.as_str());
+            }
+            if function_context {
+                args.push("--function-context");
             }
             if let Some(base) = base {
                 args.push(base);
@@ -789,12 +833,14 @@ impl GitRepo {
     /// the whole tree.
     ///
     /// git log -L lists every commit that changed the function's lines, also
-    /// under an earlier file name. git finds the function by its name at
-    /// the start of a line. When git finds none, as for a struct field or a
+    /// under an earlier file name. In a file with `line_ranges` entries git
+    /// follows those lines. In other files git finds the function by its name
+    /// at the start of a line. When git finds none, as for a struct field or a
     /// name used only in calls, -S lists the commits that add or remove the name.
     pub fn symbol_history(
         &self,
         file_paths: &[String],
+        line_ranges: &[(String, RangeInclusive<usize>)],
         function_name: &str,
         max_commits: usize,
     ) -> Result<(Vec<FileCommit>, String)> {
@@ -810,9 +856,18 @@ impl GitRepo {
                 "--format=%x00%H|%h|%an|%ae|%at|%s".to_string(),
                 format!("-{}", max_commits),
             ];
-            // \< and \> stop xyz_a from matching the line of xyz_abc.
             for file_path in file_paths {
-                args.push(format!("-L:\\<{}\\>:{}", function_name, file_path));
+                let mut ranges = line_ranges
+                    .iter()
+                    .filter(|(range_file, _)| range_file == file_path)
+                    .peekable();
+                if ranges.peek().is_none() {
+                    // \< and \> stop xyz_a from matching the line of xyz_abc.
+                    args.push(format!("-L:\\<{}\\>:{}", function_name, file_path));
+                }
+                for (_, lines) in ranges {
+                    args.push(format!("-L{},{}:{}", lines.start(), lines.end(), file_path));
+                }
             }
             let output = Command::new("git")
                 .args(&args)
@@ -1044,16 +1099,31 @@ impl GitRepo {
         md.push_str("| Line | Author | Date | Commit | Summary |\n");
         md.push_str("|------|--------|------|--------|---------|");
 
-        for info in blame {
+        let mut first = 0;
+        while first < blame.len() {
+            let info = &blame[first];
+            let mut last = first;
+            while last + 1 < blame.len()
+                && blame[last + 1].commit == info.commit
+                && blame[last + 1].line_number == blame[last].line_number + 1
+            {
+                last += 1;
+            }
+            let lines = if last == first {
+                info.line_number.to_string()
+            } else {
+                format!("{}-{}", info.line_number, blame[last].line_number)
+            };
             let date = chrono_lite_format(info.timestamp);
             md.push_str(&format!(
                 "\n| {} | {} | {} | `{}` | {} |",
-                info.line_number,
+                lines,
                 info.author,
                 date,
                 &info.commit[..7],
                 truncate(&info.summary, 40)
             ));
+            first = last + 1;
         }
 
         md
@@ -1647,6 +1717,39 @@ mod tests {
         );
     }
 
+    /// A message filter with an alternation matches commits of either branch.
+    #[test]
+    fn commit_range_message_filter_is_extended_regex() {
+        use crate::response_budget::ListWindow;
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path();
+        run_git(path, &["init", "-q"]);
+        for (file, subject) in [
+            ("xyz_a.c", "add alpha"),
+            ("xyz_b.c", "add beta"),
+            ("xyz_c.c", "add gamma"),
+        ] {
+            std::fs::write(path.join(file), "int xyz;\n").unwrap();
+            run_git(path, &["add", file]);
+            run_git(path, &["commit", "-q", "-m", subject]);
+        }
+        let git = GitRepo::new(path).unwrap();
+        let filter = CommitFilter {
+            message: Some("alpha|beta"),
+            ..Default::default()
+        };
+        let range = git
+            .commit_range(None, "HEAD", &filter, false, ListWindow::new(0, 0))
+            .unwrap();
+        let subjects: Vec<String> = range
+            .commits
+            .into_iter()
+            .map(|commit| commit.subject)
+            .collect();
+        assert_eq!(subjects, ["add alpha", "add beta"]);
+    }
+
     /// A submodule's file is absent from the superproject's HEAD, so blame and
     /// history for it have to run in the submodule's own work tree.
     #[test]
@@ -1805,7 +1908,7 @@ mod tests {
         }
 
         let repo = GitRepo::new(p).unwrap();
-        let changes = repo.recent_changes(3650).unwrap();
+        let changes = repo.recent_changes(3650, None, None, &[]).unwrap();
         assert_eq!(
             changes.len(),
             max_commits,
@@ -1894,7 +1997,9 @@ mod tests {
         run_git(p, &["update-ref", "refs/patches/work/my-patch", "HEAD"]);
 
         let repo = GitRepo::new(p).unwrap();
-        let diff = repo.commit_diff("my-patch", None, None, None).unwrap();
+        let diff = repo
+            .commit_diff("my-patch", None, None, None, false)
+            .unwrap();
         assert!(diff.contains("a_patched"), "diff was: {}", diff);
     }
 
@@ -1920,7 +2025,7 @@ mod tests {
         );
 
         let repo = GitRepo::new(p).unwrap();
-        let diff = repo.commit_diff("HEAD", None, None, None).unwrap();
+        let diff = repo.commit_diff("HEAD", None, None, None, false).unwrap();
         assert!(diff.contains("pause the widget"), "{diff}");
         assert!(diff.contains("The reason this is safe"), "{diff}");
         assert!(diff.contains("a_patched"), "{diff}");
@@ -1941,11 +2046,103 @@ mod tests {
         run_git(p, &["commit", "-qa", "-m", "edit one line"]);
 
         let repo = GitRepo::new(p).unwrap();
-        let wide = repo.commit_diff("HEAD", None, None, None).unwrap();
-        let tight = repo.commit_diff("HEAD", None, None, Some(0)).unwrap();
+        let wide = repo.commit_diff("HEAD", None, None, None, false).unwrap();
+        let tight = repo
+            .commit_diff("HEAD", None, None, Some(0), false)
+            .unwrap();
         assert!(tight.contains("+int v20_edited;"), "{tight}");
         assert!(!tight.contains(" int v17;"), "context not dropped: {tight}");
         assert!(wide.contains(" int v17;"), "{wide}");
+    }
+
+    /// Three commits on two files and two branches: each filter of
+    /// recent_changes drops the commits outside it.
+    #[test]
+    fn recent_changes_filters_by_paths_since_and_branch() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        run_git(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("xyz.c"), "int xyz_a;").unwrap();
+        run_git(p, &["add", "xyz.c"]);
+        run_git(p, &["commit", "-q", "-m", "add xyz"]);
+        std::fs::write(p.join("xyz_b.c"), "int xyz_b;").unwrap();
+        run_git(p, &["add", "xyz_b.c"]);
+        run_git(p, &["commit", "-q", "-m", "add xyz_b"]);
+        run_git(p, &["checkout", "-q", "-b", "xyz-side", "HEAD~1"]);
+        std::fs::write(p.join("xyz_c.c"), "int xyz_c;").unwrap();
+        run_git(p, &["add", "xyz_c.c"]);
+        run_git(p, &["commit", "-q", "-m", "add xyz_c"]);
+        run_git(p, &["checkout", "-q", "main"]);
+
+        let repo = GitRepo::new(p).unwrap();
+        let subjects = |changes: Vec<FileCommit>| -> Vec<String> {
+            changes.into_iter().map(|commit| commit.subject).collect()
+        };
+        let all = subjects(repo.recent_changes(7, None, None, &[]).unwrap());
+        assert_eq!(all, ["add xyz_b", "add xyz"]);
+
+        let paths = vec!["xyz_b.c".to_string()];
+        let by_path = subjects(repo.recent_changes(7, None, None, &paths).unwrap());
+        assert_eq!(by_path, ["add xyz_b"]);
+
+        let side = subjects(repo.recent_changes(7, None, Some("xyz-side"), &[]).unwrap());
+        assert_eq!(side, ["add xyz_c", "add xyz"]);
+
+        let future = repo
+            .recent_changes(7, Some("2030-01-01"), None, &[])
+            .unwrap();
+        assert!(future.is_empty(), "{future:?}");
+        let past = repo
+            .recent_changes(0, Some("2000-01-01"), None, &[])
+            .unwrap();
+        assert_eq!(past.len(), 2, "{past:?}");
+
+        assert!(repo.recent_changes(7, None, Some("-x"), &[]).is_err());
+        assert!(repo
+            .recent_changes(7, None, Some("no-such-branch"), &[])
+            .is_err());
+    }
+
+    /// A changed line deep inside a function: without function_context the
+    /// start of the function is not in the diff, with it the whole
+    /// function is, for one commit and for the base range form, with a path.
+    #[test]
+    fn commit_diff_function_context_returns_whole_function() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        run_git(p, &["init", "-q"]);
+        let body: String = (0..30)
+            .map(|line| format!("    xyz_step{};\n", line))
+            .collect();
+        let source = format!("void xyz_fn(void)\n{{\n{}}}\n", body);
+        std::fs::write(p.join("xyz.c"), &source).unwrap();
+        run_git(p, &["add", "xyz.c"]);
+        run_git(p, &["commit", "-q", "-m", "base"]);
+        std::fs::write(
+            p.join("xyz.c"),
+            source.replace("xyz_step15;", "xyz_step15_edited;"),
+        )
+        .unwrap();
+        run_git(p, &["commit", "-qa", "-m", "edit one line"]);
+
+        let repo = GitRepo::new(p).unwrap();
+        let plain = repo
+            .commit_diff("HEAD", None, Some("xyz.c"), None, false)
+            .unwrap();
+        let whole = repo
+            .commit_diff("HEAD", None, Some("xyz.c"), None, true)
+            .unwrap();
+        assert!(!plain.contains(" xyz_step0;"), "{plain}");
+        assert!(whole.contains(" xyz_step0;"), "{whole}");
+        assert!(
+            whole.contains(" xyz_step29;") || whole.contains("xyz_step29;"),
+            "{whole}"
+        );
+
+        let ranged = repo
+            .commit_diff("HEAD", Some("HEAD~1"), Some("xyz.c"), None, true)
+            .unwrap();
+        assert!(ranged.contains(" xyz_step0;"), "{ranged}");
     }
 
     /// A genuinely unknown name must still fail, and say so as git does.
@@ -1959,7 +2156,9 @@ mod tests {
         run_git(p, &["commit", "-q", "-m", "base"]);
 
         let repo = GitRepo::new(p).unwrap();
-        assert!(repo.commit_diff("no-such-patch", None, None, None).is_err());
+        assert!(repo
+            .commit_diff("no-such-patch", None, None, None, false)
+            .is_err());
     }
 
     /// Without a file the caller gets `git log -S` over the files passed in;
@@ -1976,7 +2175,7 @@ mod tests {
 
         let repo = GitRepo::new(p).unwrap();
         let paths = vec!["a.c".to_string(), "b.c".to_string()];
-        let (history, _) = repo.symbol_history(&paths, "shared", 10).unwrap();
+        let (history, _) = repo.symbol_history(&paths, &[], "shared", 10).unwrap();
         assert_eq!(history.len(), 1, "history was: {:?}", history);
         assert_eq!(history[0].subject, "add shared");
         // Regression: every commit came back as "+0 -0 across 0 file(s)".
@@ -2008,7 +2207,7 @@ mod tests {
 
         let repo = GitRepo::new(p).unwrap();
         let paths = vec!["xyz_new.c".to_string()];
-        let (history, method) = repo.symbol_history(&paths, "xyz_a", 10).unwrap();
+        let (history, method) = repo.symbol_history(&paths, &[], "xyz_a", 10).unwrap();
         let subjects: Vec<&str> = history
             .iter()
             .map(|commit| commit.subject.as_str())
@@ -2025,7 +2224,7 @@ mod tests {
         );
 
         // A struct field starts no line, so git -L finds no function for it.
-        let (history, method) = repo.symbol_history(&paths, "xyz_field", 10).unwrap();
+        let (history, method) = repo.symbol_history(&paths, &[], "xyz_field", 10).unwrap();
         assert_eq!(history.len(), 1, "{history:?}");
         assert!(method.starts_with("git log -S"), "{method}");
         assert!(method.contains("no match"), "{method}");
@@ -2188,5 +2387,36 @@ mod tests {
         assert_eq!(blame[0].author, "Test Author");
         assert_eq!(blame[0].line_number, 1);
         assert_eq!(blame[0].summary, "fix(widget): rename the gadget écran");
+    }
+
+    /// Consecutive lines of one commit form a single row with a line range.
+    #[test]
+    fn test_blame_markdown_groups_lines_per_commit() {
+        let repo = GitRepo {
+            root: std::path::PathBuf::from("."),
+        };
+        let line = |commit: &str, line_number: usize| BlameInfo {
+            commit: commit.repeat(40),
+            author: "Test Author".to_string(),
+            author_email: String::new(),
+            timestamp: 1700000000,
+            summary: "xyz change".to_string(),
+            line_number,
+        };
+        let blame = vec![
+            line("a", 520),
+            line("a", 521),
+            line("a", 522),
+            line("b", 523),
+            line("a", 524),
+        ];
+
+        let md = repo.blame_markdown(&blame);
+        let rows: Vec<&str> = md.lines().skip(2).collect();
+
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with("| 520-522 |"));
+        assert!(rows[1].starts_with("| 523 |"));
+        assert!(rows[2].starts_with("| 524 |"));
     }
 }

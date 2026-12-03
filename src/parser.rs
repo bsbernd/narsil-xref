@@ -608,7 +608,11 @@ impl LanguageParser {
                     if !capture_name.ends_with(".name") {
                         continue;
                     }
-                    let text = capture.node.utf8_text(source_bytes).unwrap_or("");
+                    let mut name_node = capture.node;
+                    if capture_name == "function.name" {
+                        name_node = name_after_macro_call(name_node, source_bytes);
+                    }
+                    let text = name_node.utf8_text(source_bytes).unwrap_or("");
                     if !text.is_empty() {
                         names.push((text.to_string(), parse_symbol_kind(capture_name)));
                     }
@@ -663,7 +667,11 @@ impl LanguageParser {
                 let node = capture.node;
                 let text = node.utf8_text(source_bytes).unwrap_or("");
 
-                if capture_name.ends_with(".name") {
+                if capture_name == "function.name" {
+                    let name_node = name_after_macro_call(node, source_bytes);
+                    name = Some(name_node.utf8_text(source_bytes).unwrap_or("").to_string());
+                    kind = Some(parse_symbol_kind(capture_name));
+                } else if capture_name.ends_with(".name") {
                     name = Some(text.to_string());
                     kind = Some(parse_symbol_kind(capture_name));
                 } else if capture_name.ends_with(".def") {
@@ -704,6 +712,39 @@ impl LanguageParser {
     }
 }
 
+/// The node naming a C function written as `T MACRO(X) name(void)`, else `name`.
+///
+/// tree-sitter-c parses `MACRO(X)` as the function declarator and `name(void)` as an
+/// attribute call after it. A definition's parameters have names, so a nameless one
+/// other than `void` marks the declarator as a macro call.
+pub(crate) fn name_after_macro_call<'tree>(name: Node<'tree>, source: &[u8]) -> Node<'tree> {
+    let Some(declarator) = name
+        .parent()
+        .filter(|node| node.kind() == "function_declarator")
+    else {
+        return name;
+    };
+    let Some(parameters) = declarator.child_by_field_name("parameters") else {
+        return name;
+    };
+    let mut cursor = parameters.walk();
+    let has_nameless_parameter = parameters.named_children(&mut cursor).any(|parameter| {
+        parameter.kind() == "parameter_declaration"
+            && parameter.child_by_field_name("declarator").is_none()
+            && parameter.utf8_text(source) != Ok("void")
+    });
+    if !has_nameless_parameter {
+        return name;
+    }
+    let mut cursor = declarator.walk();
+    let called_name = declarator
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "call_expression")
+        .and_then(|call| call.child_by_field_name("function"))
+        .filter(|function| function.kind() == "identifier");
+    called_name.unwrap_or(name)
+}
+
 /// Parse `content` into the tree that symbol extraction and the call graph read.
 ///
 /// tree-sitter-c turns a function whose `if (...) {` is split across `#if` and
@@ -722,6 +763,9 @@ fn parse_source(parser: &mut Parser, language_name: &str, content: &str) -> Resu
         return Ok(tree);
     }
     let groups = preprocessor_groups(content);
+    if groups.is_empty() {
+        return Ok(tree);
+    }
     let Some(first_branch_tree) = parser.parse(keep_first_branches(content, &groups), None) else {
         return Ok(tree);
     };
@@ -735,6 +779,9 @@ fn parse_source(parser: &mut Parser, language_name: &str, content: &str) -> Resu
             })
         })
         .collect();
+    if broken_groups.is_empty() {
+        return Ok(tree);
+    }
     let Some(repaired_tree) = parser.parse(keep_first_branches(content, &broken_groups), None)
     else {
         return Ok(tree);
@@ -1017,6 +1064,30 @@ static int helper(void) { return 0; }
         );
         // The ordinary function is still found by the query path.
         assert!(names.contains(&"helper"));
+    }
+
+    #[test]
+    fn test_parse_c_function_after_macro_call() {
+        let parser = LanguageParser::new().unwrap();
+        let content = r#"
+static void XYZ_CTOR(XYZ_PRIO) xyz_init(void)
+{
+	xyz_setup();
+}
+
+void xyz_lock(void) XYZ_ATTR(1)
+{
+	xyz_setup();
+}
+"#;
+        let path = Path::new("ctor.c");
+        let parsed = parser.parse_file(path, content).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["xyz_init", "xyz_lock"]);
+
+        let definitions = parser.definition_names(path, content).unwrap();
+        let names: Vec<_> = definitions.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["xyz_init", "xyz_lock"]);
     }
 
     /// Both `#define` forms must surface as Macro symbols: an object-like

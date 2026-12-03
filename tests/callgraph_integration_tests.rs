@@ -1069,3 +1069,28 @@ async fn get_callers_omits_the_degraded_note_when_the_graph_is_complete() {
         output
     );
 }
+
+/// A name the index lacks must not read as a function without callers.
+#[tokio::test]
+async fn get_callers_reports_a_name_the_index_lacks() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_hot_function_repo(repo.path(), 2).unwrap();
+    let engine = hot_function_engine(repo.path(), index_dir.path()).await;
+    let repo_arg = repo.path().to_str().unwrap();
+    let window = ListWindow::new(0, narsil_xref::response_budget::DEFAULT_LIST_LIMIT);
+
+    for transitive in [false, true] {
+        let err = engine
+            .get_callers(repo_arg, "xyz_absent", transitive, 5, None, window)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"), "{}", err);
+    }
+
+    let uncalled = engine
+        .get_callers(repo_arg, "caller_0", false, 5, None, window)
+        .await
+        .unwrap();
+    assert!(uncalled.contains("Found 0 direct callers"), "{}", uncalled);
+}

@@ -159,6 +159,10 @@ pings that URL when servers.json has no match; the ping starts the server:
 sse_url: http://127.0.0.1:7557
 ```
 
+`--no-sse-discovery` makes a stdio narsil-xref build its own index and never
+delegate, whatever servers.json or `sse_url` names. Use it for a run that must
+not see the user's server, such as a review in a temporary checkout.
+
 ## Memory watchdog
 
 An SSE server checks its RSS every 10 s against two limits:

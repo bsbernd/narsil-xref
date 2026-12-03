@@ -176,6 +176,16 @@ fn reads_index(tool: &str) -> bool {
     )
 }
 
+/// Whether a tool reads only the symbol table and files read from disk, so
+/// its answer does not depend on the search index, the call graph or the
+/// file content cache.
+fn reads_only_symbols(tool: &str) -> bool {
+    matches!(
+        tool,
+        "find_symbols" | "get_symbol_definition" | "go_to_definition" | "get_file" | "get_excerpt"
+    )
+}
+
 /// Read leases to hold for the duration of an index-backed tool call. Empty for
 /// tools that do not read the index, so a client can still ask what is going on
 /// while a repo is being re-indexed.
@@ -206,7 +216,12 @@ async fn query_leases(
     };
     let mut leases = Vec::with_capacity(repos.len());
     for repo in repos {
-        match engine.try_query_lease(&repo).await {
+        let lease = if reads_only_symbols(tool) {
+            engine.try_symbol_query_lease(&repo).await
+        } else {
+            engine.try_query_lease(&repo).await
+        };
+        match lease {
             Some(lease) => leases.push(lease),
             // Returning drops the leases taken so far, so a refused query never
             // holds up the update it collided with.

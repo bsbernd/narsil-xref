@@ -1,16 +1,16 @@
 #![recursion_limit = "256"]
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser as ClapParser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser as ClapParser, Subcommand, ValueEnum};
 use narsil_xref::lsp::CxxLspBackend;
 use narsil_xref::{
-    config, http_server, index, lsp, mcp, persist, pid_status, repo, sse_discovery, stats_cli,
-    stdio_proxy, streaming,
+    call_cli, config, http_server, index, lsp, mcp, persist, pid_status, repo, sse_discovery,
+    stats_cli, stdio_proxy, streaming,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn, Level};
+use tracing::{debug, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 mod byte_size;
@@ -54,6 +54,9 @@ enum Commands {
 
     /// Show accumulated performance stats (without starting the server).
     Stats(stats_cli::StatsArgs),
+
+    /// Call an MCP tool on the running server: call TOOL key=value ...
+    Call(call_cli::CallArgs),
 }
 
 #[derive(ClapParser, Debug)]
@@ -212,6 +215,11 @@ struct ServerArgs {
     #[arg(long, env = "NARSIL_SSE_URL")]
     sse_url: Option<String>,
 
+    /// Stdio only: build a local index even when servers.json or `sse_url`
+    /// names an SSE server to delegate to.
+    #[arg(long)]
+    no_sse_discovery: bool,
+
     /// Expose only these tool groups in tools/list. Example: --expose code,git
     ///
     /// Comma-separated and composable; repo-addressing tools are always
@@ -332,14 +340,27 @@ struct ServerArgs {
     unlisted_repo_settings: config::schema::RepoEntrySettings,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Runs narsil-xref and lets the process exit while a thread still waits for stdin.
+///
+/// tokio::io::stdin() reads in a blocking thread. Dropping the runtime waits for that
+/// read, so a stdio server stopped by SIGTERM would hang until its stdin closes.
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run_narsil());
+    runtime.shutdown_background();
+    result
+}
+
+async fn run_narsil() -> Result<()> {
     // SAFETY: no tree-sitter object exists before the first statement of main.
     #[cfg(target_env = "musl")]
     unsafe {
         narsil_xref::route_tree_sitter_allocations_to_mimalloc();
     }
 
+    if std::env::args_os().len() == 1 {
+        return Ok(Args::command().print_help()?);
+    }
     let args = Args::parse();
 
     // Handle subcommands (config, tools)
@@ -349,6 +370,7 @@ async fn main() -> Result<()> {
             Commands::Config(config_cmd) => config::handle_config_command(config_cmd).await,
             Commands::Tools(tools_cmd) => config::handle_tools_command(tools_cmd),
             Commands::Stats(stats_args) => stats_cli::handle_stats_command(stats_args),
+            Commands::Call(call_args) => call_cli::handle_call_command(call_args).await,
         };
     }
 
@@ -468,7 +490,9 @@ async fn main() -> Result<()> {
     // engine construction entirely. The probe is a single MCP `ping`;
     // anything that fails (no registry file, no matching repos, transport
     // error) falls through to the normal local-index path.
-    if matches!(server_args.transport, Transport::Stdio) {
+    if matches!(server_args.transport, Transport::Stdio) && server_args.no_sse_discovery {
+        info!("SSE discovery: off (--no-sse-discovery), building local index");
+    } else if matches!(server_args.transport, Transport::Stdio) {
         // --discovery-retry-secs (default 0, i.e. one probe) bounds how long
         // this process waits out the race against its SSE counterpart
         // starting moments later — see find_server_for_repos_with_retry.
@@ -895,6 +919,7 @@ async fn wait_for_terminate_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     match signal(SignalKind::terminate()) {
         Ok(mut term) => {
+            debug!("SIGTERM handler installed");
             term.recv().await;
         }
         Err(e) => {

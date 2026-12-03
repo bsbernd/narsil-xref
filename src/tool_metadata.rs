@@ -161,7 +161,7 @@ lazy_static! {
 
         map.insert("get_file", ToolMetadata {
             name: "get_file",
-            description: "File contents, optionally one contiguous start_line..end_line range. For context around scattered line numbers use get_excerpt. Pass revision (branch, tag or commit) to read the file as of that revision; requires --git.",
+            description: "File contents, optionally one contiguous start_line..end_line range. A long file without a range returns its symbol outline with line numbers; use it instead of reading the whole file. For context around scattered line numbers use get_excerpt. Pass revision (branch, tag or commit) to read the file as of that revision; requires --git.",
             category: ToolCategory::Repository,
             tags: ["file", "read", "content"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -174,7 +174,8 @@ lazy_static! {
                     "path": {"type": "string", "description": "File path relative to repository root"},
                     "start_line": {"type": "integer", "description": "Start line (1-indexed, optional)"},
                     "end_line": {"type": "integer", "description": "End line (inclusive, optional)"},
-                    "revision": {"type": "string", "description": "Branch, tag or commit to read the file at (default: working tree; requires --git)"}
+                    "revision": {"type": "string", "description": "Branch, tag or commit to read the file at (default: working tree; requires --git)"},
+                    "full": {"type": "boolean", "description": "Return the whole file even when it is long (default: false: a long file without start_line/end_line returns its symbol outline)"}
                 },
                 "required": ["repo", "path"]
             }),
@@ -184,7 +185,7 @@ lazy_static! {
 
         map.insert("get_excerpt", ToolMetadata {
             name: "get_excerpt",
-            description: "Context around a list of specific line numbers, expanded to function or class boundaries. Takes `lines`; a `start_line`/`end_line` range is read as one plain range, like get_file.",
+            description: "Context around a list of specific line numbers, expanded to function or class boundaries. Takes `lines`; a `start_line`/`end_line` range is read as one plain range, like get_file. Use it instead of reading a whole file when you know the lines.",
             category: ToolCategory::Repository,
             tags: ["excerpt", "context", "lines", "code"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -347,7 +348,7 @@ lazy_static! {
 
         map.insert("find_symbols", ToolMetadata {
             name: "find_symbols",
-            description: "Find structs, classes, enums, interfaces, functions and methods by name pattern or kind. Exact and glob matching; for typo tolerance use workspace_symbol_search.",
+            description: "Find structs, classes, enums, interfaces, functions and methods by name pattern or kind. Exact and glob matching; for typo tolerance use workspace_symbol_search. With file_pattern it lists a file's symbols and lines, in place of reading the file.",
             category: ToolCategory::Symbols,
             tags: ["symbols", "find", "search", "structs", "functions"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -372,7 +373,7 @@ lazy_static! {
 
         map.insert("get_symbol_definition", ToolMetadata {
             name: "get_symbol_definition",
-            description: "Get the full definition of a symbol with surrounding context. Returns the source code with line numbers.",
+            description: "Get the full definition of a symbol with surrounding context. Returns the source code with line numbers. Use it instead of reading the file that holds the function or type.",
             category: ToolCategory::Symbols,
             tags: ["symbol", "definition", "source", "context"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -577,7 +578,7 @@ lazy_static! {
 
         map.insert("get_callers", ToolMetadata {
             name: "get_callers",
-            description: "Find functions that call a given function. Requires --call-graph flag.",
+            description: "Find functions that call a given function. Requires --call-graph flag. Use it instead of reading files to find who calls a function.",
             category: ToolCategory::CallGraph,
             tags: ["callers", "callgraph", "references", "analysis"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -746,6 +747,9 @@ lazy_static! {
                 "properties": {
                     "repo": {"type": "string"},
                     "days": {"type": "integer", "description": "Number of days to look back (default: 7)"},
+                    "since": {"type": "string", "description": "Date such as 2026-10-25 to list commits from (git --since); replaces days"},
+                    "branch": {"type": "string", "description": "Revision to list instead of HEAD"},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Files or directories; lists only commits touching them"},
                     "limit": {"type": "integer", "description": "Max commits to list (default: 20; 0 = all). At most 500 commits are read, so a count of 500 may be a lower bound"},
                     "offset": {"type": "integer", "description": "Index of the first commit to list (default: 0)"}
                 },
@@ -772,7 +776,7 @@ lazy_static! {
                     "paths": {"type": "array", "items": {"type": "string"}, "description": "Only commits that touch these repo-relative paths or directories (git log -- <paths>); deleted paths work"},
                     "query": {"type": "string", "description": "Only commits whose diff adds or removes this text. Lists newest first without a total count, since counting diffs the whole range"},
                     "mode": {"type": "string", "enum": ["text", "regex"], "description": "How query matches: text (default) = literal string whose occurrence count changes (git log -S); regex = added or removed line matching the regex (git log -G)"},
-                    "message": {"type": "string", "description": "Only commits whose message matches this case-sensitive regex (git log --grep)"},
+                    "message": {"type": "string", "description": "Only commits whose message matches this case-sensitive extended regex (git log --grep --extended-regexp)"},
                     "include_body": {"type": "boolean", "description": "Include commit bodies (default: false)"},
                     "limit": {"type": "integer", "minimum": 0, "description": "Maximum commits to return (default: 50; 0 = all)"},
                     "offset": {"type": "integer", "minimum": 0, "description": "Index of the first commit to list, oldest first (newest first with query) (default: 0)"}
@@ -842,7 +846,8 @@ lazy_static! {
                     "base": {"type": "string", "description": "Optional revision. With it, returns the one combined diff from base to commit (git diff base commit) instead of the single commit with its message"},
                     "path": {"type": "string", "description": "Optional file path to filter the diff"},
                     "max_bytes": {"type": "integer", "description": "Cap the response in bytes (default 48 KB, floor 4 KB). Lower it to fit two commits in one answer; files past the cap are listed, not cut mid-hunk"},
-                    "context_lines": {"type": "integer", "description": "Diff context lines around each hunk (git -U, default 3). 0 or 1 shrinks a diff without dropping files"}
+                    "context_lines": {"type": "integer", "description": "Diff context lines around each hunk (git -U, default 3). 0 or 1 shrinks a diff without dropping files"},
+                    "function_context": {"type": "boolean", "description": "Show each changed function whole (git --function-context, default false)"}
                 },
                 "required": ["repo", "commit"]
             }),

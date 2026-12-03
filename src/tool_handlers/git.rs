@@ -66,8 +66,18 @@ impl ToolHandler for GetRecentChangesHandler {
     async fn execute(&self, engine: &CodeIntelEngine, args: Value) -> Result<String> {
         let repo = args.get_str("repo").unwrap_or("");
         let days = args.get_u64_or("days", 7) as u32;
+        let since = args.get_str("since").filter(|since| !since.is_empty());
+        let branch = args.get_str("branch").filter(|branch| !branch.is_empty());
+        let paths: Vec<String> = args
+            .get_array("paths")
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.as_str().map(str::to_string))
+            .collect();
         let window = super::list_window(&args, DEFAULT_BRANCH_INFO_LIMIT);
-        engine.get_recent_changes(repo, days, window).await
+        engine
+            .get_recent_changes(repo, days, since, branch, &paths, window)
+            .await
     }
 }
 
@@ -168,8 +178,17 @@ impl ToolHandler for GetCommitDiffHandler {
         let path = args.get_str("path");
         let max_bytes = args.get_u64("max_bytes").map(|v| v as usize);
         let context_lines = args.get_u64("context_lines").map(|v| v as usize);
+        let function_context = args.get_bool_or("function_context", false);
         engine
-            .get_commit_diff(repo, commit, base, path, max_bytes, context_lines)
+            .get_commit_diff(
+                repo,
+                commit,
+                base,
+                path,
+                max_bytes,
+                context_lines,
+                function_context,
+            )
             .await
     }
 }

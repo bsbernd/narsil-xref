@@ -65,8 +65,9 @@ impl ToolHandler for GetFileHandler {
         let start_line = args.get_u64("start_line").map(|v| v as usize);
         let end_line = args.get_u64("end_line").map(|v| v as usize);
         let revision = args.get_str("revision");
+        let full = args.get_bool_or("full", false);
         engine
-            .get_file(repo, path, start_line, end_line, revision)
+            .get_file(repo, path, start_line, end_line, revision, full)
             .await
     }
 }
@@ -109,7 +110,7 @@ impl ToolHandler for GetExcerptHandler {
             // than erroring and making the caller re-issue the same request
             // against the other tool.
             return engine
-                .get_file(repo, path, start_line, end_line, None)
+                .get_file(repo, path, start_line, end_line, None, false)
                 .await;
         }
         if lines.is_empty() {

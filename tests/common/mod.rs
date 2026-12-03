@@ -143,6 +143,7 @@ impl TestMcpServer {
         let mut args = vec![
             "--repos".to_string(),
             repo_path.to_string_lossy().to_string(),
+            "--no-sse-discovery".to_string(),
         ];
 
         for feature in features {

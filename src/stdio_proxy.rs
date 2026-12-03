@@ -48,7 +48,7 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// State for one stdio↔SSE proxy session: the upstream endpoint, the captured
 /// `Mcp-Session-Id`, and the cached MCP handshake so a server restart can be
 /// papered over by re-establishing a fresh session and replaying the request.
-struct ProxySession {
+pub(crate) struct ProxySession {
     client: reqwest::Client,
     /// `<base_url>/mcp`; updated if rediscovery finds the server on a new URL.
     endpoint: String,
@@ -82,7 +82,7 @@ struct ProxySession {
 const TOOLS_LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
 
 /// Result of forwarding one stdin line upstream.
-enum Forward {
+pub(crate) enum Forward {
     /// Response body to write back to stdout.
     Body(Vec<u8>),
     /// 202 Accepted — a notification with no response to forward.
@@ -90,7 +90,7 @@ enum Forward {
 }
 
 impl ProxySession {
-    fn new(base_url: &str, repos: &[PathBuf]) -> Result<Self> {
+    pub(crate) fn new(base_url: &str, repos: &[PathBuf]) -> Result<Self> {
         let endpoint = format!("{}/mcp", base_url.trim_end_matches('/'));
         let client = reqwest::Client::builder()
             .timeout(UPSTREAM_TIMEOUT)
@@ -226,7 +226,7 @@ impl ProxySession {
     /// server rebinds the same port on restart. Any other non-2xx terminates.
     /// A timeout is answered with an error instead: the server is alive and
     /// still working, and replaying the line would run the request twice.
-    async fn forward(&mut self, line: &str) -> Result<Forward> {
+    pub(crate) async fn forward(&mut self, line: &str) -> Result<Forward> {
         let mut reconnects: u32 = 0;
         loop {
             let response = match self.post_once(line).await {

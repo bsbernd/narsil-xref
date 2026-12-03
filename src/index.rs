@@ -105,6 +105,10 @@ const DEFINITION_BUILD_PROGRESS_FILES: usize = 10_000;
 /// return no diff at all.
 const MIN_COMMIT_DIFF_BYTES: usize = 4 * 1024;
 
+/// get_file without a line range answers a file longer than this with its
+/// symbol outline instead of the content, so a caller picks the range it needs.
+const GET_FILE_OUTLINE_MIN_LINES: usize = 400;
+
 /// Options for configuring the CodeIntelEngine
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -301,10 +305,9 @@ fn is_merge_conflict_artifact(path: &Path) -> bool {
 }
 
 /// How long a query waits for an in-flight index update before it is refused.
-/// Long enough to absorb the incremental batches a save or a small commit
-/// triggers — those finish in well under a second, and a caller told to retry
-/// waits longer than that anyway — while still far short of a checkout.
-const INDEX_LEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+/// Covers a kernel-tree watch batch or index pass, which take several seconds,
+/// and stays well below the stdio proxy's UPSTREAM_TIMEOUT (60 s).
+const INDEX_LEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How a repository came to be registered. Only an adopted repo is ever swept:
 /// the repos a server was started with are its declared set, however long they
@@ -388,6 +391,15 @@ pub fn spawn_idle_repo_sweep(engine: Arc<CodeIntelEngine>) -> tokio::sync::broad
 /// update is one busy window, not a race renewed per file batch.
 type IndexLease = Arc<tokio::sync::RwLock<()>>;
 
+/// The read side of `lease`, or None after INDEX_LEASE_GRACE.
+async fn read_lease_within_grace(
+    lease: IndexLease,
+) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    tokio::time::timeout(INDEX_LEASE_GRACE, lease.read_owned())
+        .await
+        .ok()
+}
+
 /// Refusal handed to a query whose repo is mid-update. Retryable: the same
 /// request succeeds once the update finishes.
 #[derive(Debug)]
@@ -445,6 +457,8 @@ pub struct IndexUpdateLeases {
     _gate: tokio::sync::OwnedMutexGuard<()>,
     /// Held write leases, keyed by canonical repo path.
     leases: HashMap<String, tokio::sync::OwnedRwLockWriteGuard<()>>,
+    /// Held write sides of the symbol leases, keyed by canonical repo path.
+    symbol_leases: HashMap<String, tokio::sync::OwnedRwLockWriteGuard<()>>,
 }
 
 impl IndexUpdateLeases {
@@ -457,6 +471,18 @@ impl IndexUpdateLeases {
     /// already holds `_gate`, so acquisition order across repos added one at
     /// a time this way still cannot deadlock against another updater.
     pub async fn add(&mut self, engine: &CodeIntelEngine, repo_key: &str) {
+        self.add_keeping_symbols(engine, repo_key).await;
+        if !self.symbol_leases.contains_key(repo_key) {
+            self.symbol_leases.insert(
+                repo_key.to_string(),
+                engine.symbol_lease(repo_key).write_owned().await,
+            );
+        }
+    }
+
+    /// Like `add()`, but symbol-only queries on `repo_key` keep answering, for
+    /// an update that leaves the repo's symbols as they are.
+    pub async fn add_keeping_symbols(&mut self, engine: &CodeIntelEngine, repo_key: &str) {
         if !self.leases.contains_key(repo_key) {
             self.leases.insert(
                 repo_key.to_string(),
@@ -510,6 +536,8 @@ pub struct CodeIntelEngine {
     query_cache: Arc<QueryCache>,
     /// Tracks whether background initialization has completed
     initialization_complete: AtomicBool,
+    /// Repos whose pass in complete_initialization() has finished, so their call graph is built
+    startup_pass_done: dashmap::DashSet<String>,
     /// Number of repositories that have been fully indexed
     indexed_repos_count: AtomicUsize,
     /// RSS after the last full index pass, reindex or forget_repo; 0 before the
@@ -552,6 +580,9 @@ pub struct CodeIntelEngine {
     index_filtered_repos: DashMap<String, bool>,
     /// Per-repo index leases keyed by canonical repo path, created on first use.
     index_leases: DashMap<String, IndexLease>,
+    /// Per-repo leases of the tools that read only symbols and files, so an
+    /// update that keeps the symbols can leave those tools answering.
+    symbol_leases: DashMap<String, IndexLease>,
     /// Admits one index update at a time. Updates take several per-repo leases
     /// at once (reindex_all, a watch batch spanning repos); serializing them
     /// makes their acquisition order irrelevant. `Arc`-wrapped so the owned
@@ -748,6 +779,7 @@ impl CodeIntelEngine {
             analysis_cache,
             query_cache,
             initialization_complete: AtomicBool::new(false),
+            startup_pass_done: dashmap::DashSet::new(),
             indexed_repos_count: AtomicUsize::new(0),
             memory_baseline: AtomicUsize::new(0),
             total_repos_count: AtomicUsize::new(total_repos),
@@ -762,6 +794,7 @@ impl CodeIntelEngine {
             unlisted_repo_settings,
             index_filtered_repos: DashMap::new(),
             index_leases: DashMap::new(),
+            symbol_leases: DashMap::new(),
             update_gate: Arc::new(tokio::sync::Mutex::new(())),
             shared_self: std::sync::Weak::new(),
             deferred_first_passes: parking_lot::Mutex::new(HashSet::new()),
@@ -771,75 +804,83 @@ impl CodeIntelEngine {
         let mut loaded_repos: Vec<String> = Vec::new();
         if options.persist_enabled {
             if let Some(ref store) = engine.index_store {
-                for repo_path in &expanded_repos {
-                    if let Ok(persisted) = store.load_repo(repo_path) {
-                        if !persisted.files.is_empty() {
-                            let repo_name = match canonical_repo_key(repo_path) {
-                                Ok(k) => k,
-                                Err(e) => {
-                                    warn!("Skipping cached repo {:?}: {}", repo_path, e);
-                                    continue;
-                                }
-                            };
-
-                            // Load symbols from persisted index
-                            let symbols: Vec<Symbol> = persisted
-                                .files
-                                .values()
-                                .flat_map(|f| f.symbols.clone())
-                                .collect();
-
-                            info!(
-                                "Loaded {} symbols from persisted index for {}",
-                                symbols.len(),
-                                repo_name
-                            );
-
-                            // Calculate metadata from persisted data
-                            let mut languages: HashMap<String, LanguageStats> = HashMap::new();
-                            let mut total_lines = 0;
-
-                            for file_meta in persisted.files.values() {
-                                let ext = file_meta
-                                    .path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .unwrap_or("unknown");
-                                let lang = ext_to_language(ext);
-                                let stats = languages.entry(lang).or_default();
-                                stats.file_count += 1;
-                                stats.byte_count += file_meta.size as usize;
-                                // Estimate lines from symbols
-                                let max_line = file_meta
-                                    .symbols
-                                    .iter()
-                                    .map(|s| s.end_line)
-                                    .max()
-                                    .unwrap_or(0);
-                                stats.line_count += max_line;
-                                total_lines += max_line;
-                            }
-
-                            let metadata = RepoMetadata {
-                                name: repo_name.clone(),
-                                path: repo_path.clone(),
-                                file_count: persisted.files.len(),
-                                total_lines,
-                                languages,
-                                last_indexed: SystemTime::UNIX_EPOCH
-                                    + std::time::Duration::from_secs(persisted.updated_at),
-                                head_hash: persisted.head_hash.clone(),
-                                cdb_hash: persisted.cdb_hash.clone(),
-                                cdb_head_hash: persisted.cdb_head_hash.clone(),
-                                options_hash: persisted.options_hash.clone(),
-                                logic_version: persisted.logic_version,
-                            };
-
-                            engine.repos.insert(repo_name.clone(), metadata);
-                            engine.symbols.insert(repo_name.clone(), symbols);
-                            loaded_repos.push(repo_name);
+                // The stores are independent files, and reading the largest
+                // ones one after another delays the start of indexing.
+                let cached: Vec<(String, RepoMetadata, Vec<Symbol>)> = expanded_repos
+                    .par_iter()
+                    .filter_map(|repo_path| {
+                        let persisted = store.load_repo(repo_path).ok()?;
+                        if persisted.files.is_empty() {
+                            return None;
                         }
-                    }
+                        let repo_name = match canonical_repo_key(repo_path) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                warn!("Skipping cached repo {:?}: {}", repo_path, e);
+                                return None;
+                            }
+                        };
+
+                        // Load symbols from persisted index
+                        let symbols: Vec<Symbol> = persisted
+                            .files
+                            .values()
+                            .flat_map(|f| f.symbols.clone())
+                            .collect();
+
+                        info!(
+                            "Loaded {} symbols from persisted index for {}",
+                            symbols.len(),
+                            repo_name
+                        );
+
+                        // Calculate metadata from persisted data
+                        let mut languages: HashMap<String, LanguageStats> = HashMap::new();
+                        let mut total_lines = 0;
+
+                        for file_meta in persisted.files.values() {
+                            let ext = file_meta
+                                .path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("unknown");
+                            let lang = ext_to_language(ext);
+                            let stats = languages.entry(lang).or_default();
+                            stats.file_count += 1;
+                            stats.byte_count += file_meta.size as usize;
+                            // Estimate lines from symbols
+                            let max_line = file_meta
+                                .symbols
+                                .iter()
+                                .map(|s| s.end_line)
+                                .max()
+                                .unwrap_or(0);
+                            stats.line_count += max_line;
+                            total_lines += max_line;
+                        }
+
+                        let metadata = RepoMetadata {
+                            name: repo_name.clone(),
+                            path: repo_path.clone(),
+                            file_count: persisted.files.len(),
+                            total_lines,
+                            languages,
+                            last_indexed: SystemTime::UNIX_EPOCH
+                                + std::time::Duration::from_secs(persisted.updated_at),
+                            head_hash: persisted.head_hash.clone(),
+                            cdb_hash: persisted.cdb_hash.clone(),
+                            cdb_head_hash: persisted.cdb_head_hash.clone(),
+                            options_hash: persisted.options_hash.clone(),
+                            logic_version: persisted.logic_version,
+                        };
+
+                        Some((repo_name, metadata, symbols))
+                    })
+                    .collect();
+                for (repo_name, metadata, symbols) in cached {
+                    engine.repos.insert(repo_name.clone(), metadata);
+                    engine.symbols.insert(repo_name.clone(), symbols);
+                    loaded_repos.push(repo_name);
                 }
             }
         }
@@ -986,11 +1027,20 @@ impl CodeIntelEngine {
 
             if repo_path.exists() {
                 // A query landing mid-build would be answered from a repo whose
-                // symbols are still being filled in.
-                let _leases = self
-                    .index_update_leases(std::slice::from_ref(&repo_name))
-                    .await;
-                if let Err(e) = self.index_repo(repo_path).await {
+                // symbols are still being filled in. Symbols loaded from the
+                // cache with a matching fingerprint stay as they are.
+                let mut leases = self.begin_update_window().await;
+                if from_cache && !fingerprint_stale {
+                    leases.add_keeping_symbols(self, &repo_name).await;
+                } else {
+                    leases.add(self, &repo_name).await;
+                }
+                let indexed = self.index_repo(repo_path).await;
+                // index_repo() adds the symbols of newly pulled-in files. A
+                // find_symbols answer cached before that would leave them out.
+                leases.add(self, &repo_name).await;
+                self.query_cache.invalidate_for_repo(&repo_name);
+                if let Err(e) = indexed {
                     warn!("Failed to index {:?}: {}", repo_path, e);
                 } else {
                     self.indexed_repos_count.fetch_add(1, Ordering::Release);
@@ -1003,11 +1053,17 @@ impl CodeIntelEngine {
             } else {
                 warn!("Repository path does not exist: {:?}", repo_path);
             }
+            self.startup_pass_done.insert(repo_name.clone());
             done_repos += 1;
             info!(
                 "Indexed {}/{} repositories: {}",
                 done_repos, total_repos, repo_name
             );
+
+            // Dropping the leases put the first query waiting on this repo in
+            // this worker's LIFO slot, which no other worker steals. The next
+            // index_repo() blocks this worker for seconds without awaiting.
+            tokio::task::yield_now().await;
         }
 
         // Persist the freshly-built index so subsequent startups skip embedding
@@ -1068,6 +1124,11 @@ impl CodeIntelEngine {
     /// Check if background initialization has completed
     pub fn is_fully_initialized(&self) -> bool {
         self.initialization_complete.load(Ordering::Acquire)
+    }
+
+    /// Whether call-graph queries on `repo_key` can answer from a built graph.
+    fn call_graph_ready(&self, repo_key: &str) -> bool {
+        self.is_fully_initialized() || self.startup_pass_done.contains(repo_key)
     }
 
     /// Get detailed initialization status
@@ -2000,7 +2061,13 @@ impl CodeIntelEngine {
                 );
             } else if crate::gtags::gtags_binary_present() {
                 if let Some(gtags) = &self.gtags_manager {
+                    let gtags_start = std::time::Instant::now();
                     gtags.ensure_database(path).await;
+                    info!(
+                        "timing: gtags ensure_database in {:?} for {}",
+                        gtags_start.elapsed(),
+                        repo_name
+                    );
                 }
             }
         }
@@ -2015,7 +2082,13 @@ impl CodeIntelEngine {
         {
             if self.gtags_generate_for_repo(path) && crate::gtags::gtags_binary_present() {
                 if let Some(gtags) = &self.gtags_manager {
+                    let gtags_start = std::time::Instant::now();
                     gtags.update_database(path).await;
+                    info!(
+                        "timing: gtags update_database in {:?} for {}",
+                        gtags_start.elapsed(),
+                        repo_name
+                    );
                 }
             } else {
                 warn!(
@@ -2043,17 +2116,37 @@ impl CodeIntelEngine {
                     })
                     .collect()
             };
+        let base_parse_start = std::time::Instant::now();
         let mut parsed_results = parse_files(&files);
+        info!(
+            "timing: base parse_files of {} files in {:?} for {}",
+            files.len(),
+            base_parse_start.elapsed(),
+            repo_name
+        );
 
         // --index-filter keeps only the files its rules name, so a definition or
         // header that in-scope code calls or includes directly is left out and
         // reads as "not indexed". Index those specific files too.
         if repo_index_filtered {
+            let pull_in_start = std::time::Instant::now();
             let pulled_in = self
                 .pull_in_referenced_files(path, &all_files, &parsed_results)
                 .await;
+            info!(
+                "timing: pull_in_referenced_files in {:?} for {}",
+                pull_in_start.elapsed(),
+                repo_name
+            );
             if !pulled_in.files.is_empty() {
+                let extra_parse_start = std::time::Instant::now();
                 let extra = parse_files(&pulled_in.files);
+                info!(
+                    "timing: parse_files of {} pulled-in files in {:?} for {}",
+                    pulled_in.files.len(),
+                    extra_parse_start.elapsed(),
+                    repo_name
+                );
                 info!(
                     "--index-filter: pulled in {} file(s) referenced by in-scope code in {} \
                      ({} via #include, {} via gtags, {} via definition map)",
@@ -2318,6 +2411,7 @@ impl CodeIntelEngine {
         }
 
         // Batch-insert all pre-tokenized search documents under a single write lock.
+        let search_add_start = std::time::Instant::now();
         self.search_index.batch_add_documents(search_docs);
 
         // TF-IDF vocabulary finalisation — skip when symbols came from the
@@ -2328,6 +2422,11 @@ impl CodeIntelEngine {
             // accumulated before the single O(V log V) sort.
             self.embedding_engine.finalize();
         }
+        info!(
+            "timing: search batch_add_documents + embedding finalize in {:?} for {}",
+            search_add_start.elapsed(),
+            repo_name
+        );
 
         // Fold in the newly pulled-in files' symbols before the count is
         // reported, so the log describes what the index actually holds.
@@ -2402,6 +2501,10 @@ impl CodeIntelEngine {
             }
         }
 
+        // Freeing the parse trees of a large repo takes seconds, and the
+        // caller holds the index update lease until index_repo() returns.
+        tokio::task::spawn_blocking(move || drop(trees_for_callgraph));
+
         // Phases 5/6: augment the C/C++ call graph from LSP callHierarchy and
         // gtags references. The baseline graph built above provides the nodes
         // merge_edges folds edges onto. A fingerprint-matching repo replays the
@@ -2441,8 +2544,14 @@ impl CodeIntelEngine {
         if repo_index_filtered {
             let mut repo_files: Vec<PathBuf> = all_files.into_iter().collect();
             repo_files.sort();
+            let definition_build_start = std::time::Instant::now();
             self.spawn_definition_build(path, &repo_name, repo_files)
                 .await;
+            info!(
+                "timing: spawn_definition_build in {:?} for {}",
+                definition_build_start.elapsed(),
+                repo_name
+            );
         }
 
         Ok(())
@@ -2591,6 +2700,7 @@ impl CodeIntelEngine {
 
         // Headers. The same header is included by many files, so collect the
         // distinct (including directory, target) pairs and resolve each once.
+        let include_start = std::time::Instant::now();
         let mut includes: BTreeSet<(&Path, String)> = BTreeSet::new();
         for (file, content, _) in base {
             let is_cxx = file
@@ -2634,33 +2744,63 @@ impl CodeIntelEngine {
                 }
             }
         }
+        info!(
+            "timing: include resolution in {:?} for {:?}",
+            include_start.elapsed(),
+            repo_path
+        );
 
         // Callees no in-scope file defines. gtags and the definition map answer
         // the same question about them, so resolve the names once.
+        let unresolved_start = std::time::Instant::now();
         let unresolved = unresolved_callee_names(base);
+        info!(
+            "timing: unresolved_callee_names ({} names) in {:?} for {:?}",
+            unresolved.len(),
+            unresolved_start.elapsed(),
+            repo_path
+        );
+
+        let has_definition_map = self
+            .index_store
+            .as_ref()
+            .is_some_and(|store| store.definition_stats(repo_path).is_some());
 
         // gtags indexes the whole repo regardless of --index-filter, so it can
-        // name the file holding a definition the filter dropped.
-        if !unresolved.is_empty() {
+        // name the file holding a definition the filter dropped. With a
+        // definition map, `global` adds nothing and fails on long name batches.
+        if !unresolved.is_empty() && !has_definition_map {
             if let Some(gtags) = &self.gtags_manager {
                 if self.gtags_repo_enabled(repo_path) {
+                    let gtags_start = std::time::Instant::now();
                     for rel in gtags.find_definition_files(&unresolved, repo_path).await {
                         candidates
                             .entry(repo_path.join(rel))
                             .or_insert(PullInSource::Gtags);
                     }
+                    info!(
+                        "timing: gtags find_definition_files in {:?} for {:?}",
+                        gtags_start.elapsed(),
+                        repo_path
+                    );
                 }
             }
         }
 
         // The definition map answers for every language narsil parses and needs
         // no external tool, so for a repo gtags does not index it is the only
-        // source. Consulted last, so a file gtags already named keeps its
-        // attribution and the reported counts still sum to the total.
+        // source.
         if !unresolved.is_empty() {
             if let Some(store) = &self.index_store {
                 if store.definition_stats(repo_path).is_some() {
-                    match store.definitions_of(repo_path, &unresolved) {
+                    let lookup_start = std::time::Instant::now();
+                    let looked_up = store.definitions_of(repo_path, &unresolved);
+                    info!(
+                        "timing: definition map definitions_of in {:?} for {:?}",
+                        lookup_start.elapsed(),
+                        repo_path
+                    );
+                    match looked_up {
                         Ok(hits) => {
                             for hit in hits {
                                 candidates
@@ -2981,6 +3121,14 @@ impl CodeIntelEngine {
             .clone()
     }
 
+    /// The symbol lease for `repo_key`, created on first use.
+    fn symbol_lease(&self, repo_key: &str) -> IndexLease {
+        self.symbol_leases
+            .entry(repo_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
+            .clone()
+    }
+
     /// Read lease for a query against `repo_key`, or None when an index update
     /// holds — or is waiting for — the write side. None is the EAGAIN case: the
     /// caller must refuse rather than answer from an index being rebuilt.
@@ -2988,10 +3136,15 @@ impl CodeIntelEngine {
         &self,
         repo_key: &str,
     ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        let lease = self.index_lease(repo_key);
-        tokio::time::timeout(INDEX_LEASE_GRACE, lease.read_owned())
-            .await
-            .ok()
+        read_lease_within_grace(self.index_lease(repo_key)).await
+    }
+
+    /// Like `try_query_lease`, for a tool that reads only symbols and files.
+    pub async fn try_symbol_query_lease(
+        &self,
+        repo_key: &str,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        read_lease_within_grace(self.symbol_lease(repo_key)).await
     }
 
     /// Begin an update window covering no repos yet. Waits for in-flight
@@ -3004,6 +3157,7 @@ impl CodeIntelEngine {
         IndexUpdateLeases {
             _gate: gate,
             leases: HashMap::new(),
+            symbol_leases: HashMap::new(),
         }
     }
 
@@ -3031,6 +3185,7 @@ impl CodeIntelEngine {
         let mut leases = IndexUpdateLeases {
             _gate: gate,
             leases: HashMap::new(),
+            symbol_leases: HashMap::new(),
         };
         for key in repo_keys {
             tokio::time::timeout(timeout, leases.add(self, key))
@@ -3346,6 +3501,7 @@ impl CodeIntelEngine {
         // resolves anyway.
         drop(leases);
         self.index_leases.remove(&repo_key);
+        self.symbol_leases.remove(&repo_key);
 
         info!("Forgot repository {}", repo_key);
         Ok(format!("Forgot repository: {}", repo_key))
@@ -3380,9 +3536,14 @@ impl CodeIntelEngine {
     /// subdirectory of `root`; resolving it to `root`'s index would silently
     /// answer from the wrong checkout's files.
     fn crosses_git_boundary(root: &Path, target: &Path) -> bool {
+        // A submodule's sources are part of `root`'s index.
+        let submodules = submodule_paths(root);
         let mut current = target;
         while current != root {
-            if current.join(".git").exists() {
+            let is_submodule = current
+                .strip_prefix(root)
+                .is_ok_and(|relative| submodules.iter().any(|sub| Path::new(sub) == relative));
+            if current.join(".git").exists() && !is_submodule {
                 return true;
             }
             match current.parent() {
@@ -3464,35 +3625,17 @@ impl CodeIntelEngine {
             .canonicalize()
             .with_context(|| format!("Failed to canonicalize repo path '{}'", input))?;
 
-        // Match against indexed repos: exact, or a subdirectory of one.
-        for entry in self.repos.iter() {
-            let stored = &entry.value().path;
-            let stored_canonical = match stored.canonicalize() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if Self::path_matches_repo_root(&stored_canonical, &canonical_input) {
-                return Ok(stored_canonical.to_string_lossy().into_owned());
-            }
+        // Match against indexed repos: exact, or a subdirectory of one. The
+        // deepest root wins, since a submodule registered on its own also matches its parent.
+        let deepest_root = self
+            .indexed_repo_paths()
+            .into_iter()
+            .filter(|root| Self::path_matches_repo_root(root, &canonical_input))
+            .max_by_key(|root| root.components().count());
+        match deepest_root {
+            Some(root) => Ok(root.to_string_lossy().into_owned()),
+            None => Err(self.repo_not_found_error(input)),
         }
-
-        // Fall back to the configured repo paths (set synchronously at
-        // construction) for a repo that hasn't reached the front of
-        // complete_initialization()'s indexing loop yet — self.repos above is
-        // only populated once that repo's (potentially slow) index_repo() call
-        // finishes. Without this, a request landing during startup gets a
-        // misleading "repo not found" for a repo that IS configured.
-        for repo_path in &self.registered_repo_paths() {
-            let stored_canonical = match repo_path.canonicalize() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if Self::path_matches_repo_root(&stored_canonical, &canonical_input) {
-                return Ok(stored_canonical.to_string_lossy().into_owned());
-            }
-        }
-
-        Err(self.repo_not_found_error(input))
     }
 
     /// The key of the indexed repository `alias` (`<repo>@<branch>`) names:
@@ -4401,9 +4544,12 @@ impl CodeIntelEngine {
                 .get_hover(&language, &file_path, symbol.start_line as u32, 0)
                 .await
             {
-                output.push_str("\n## Type Information (LSP enhanced)\n\n");
-                output.push_str(&crate::lsp::hover_to_markdown(&hover));
-                output.push('\n');
+                let hover_text = crate::lsp::hover_to_markdown(&hover);
+                if !hover_hides_type_body(&symbol.kind, &hover_text) {
+                    output.push_str("\n## Type Information (LSP enhanced)\n\n");
+                    output.push_str(&hover_text);
+                    output.push('\n');
+                }
             }
         }
         for (i, line) in lines[start..end].iter().enumerate() {
@@ -4730,6 +4876,7 @@ impl CodeIntelEngine {
         start_line: Option<usize>,
         end_line: Option<usize>,
         revision: Option<&str>,
+        full: bool,
     ) -> Result<String> {
         let repo_key = self.resolve_repo(repo)?;
         let repo_path = PathBuf::from(&repo_key);
@@ -4750,6 +4897,12 @@ impl CodeIntelEngine {
         };
 
         let lines: Vec<&str> = content.lines().collect();
+        let no_range = start_line.is_none() && end_line.is_none() && revision.is_none();
+        if no_range && !full && lines.len() > GET_FILE_OUTLINE_MIN_LINES {
+            if let Some(outline) = self.file_outline(&repo_key, path, lines.len()) {
+                return Ok(outline);
+            }
+        }
         let start = start_line.unwrap_or(1).saturating_sub(1);
         let end = end_line.unwrap_or(lines.len()).min(lines.len());
 
@@ -4822,6 +4975,32 @@ impl CodeIntelEngine {
         }
 
         Ok(output)
+    }
+
+    /// Lets a caller of get_file pick the range it needs from a large file:
+    /// the line count and the file's indexed symbols in file order. None when
+    /// the index holds no symbol for the file.
+    fn file_outline(&self, repo_key: &str, path: &str, line_count: usize) -> Option<String> {
+        let symbols = self.symbols.get(repo_key)?;
+        let mut file_symbols: Vec<_> = symbols.iter().filter(|s| s.file_path == path).collect();
+        if file_symbols.is_empty() {
+            return None;
+        }
+        file_symbols.sort_by_key(|symbol| symbol.start_line);
+
+        let mut output = format!(
+            "# {}\n\n{} lines; outline of its symbols:\n\n",
+            path, line_count
+        );
+        for symbol in file_symbols {
+            output.push_str(&format!(
+                "{:?} {} {}-{}\n",
+                symbol.kind, symbol.name, symbol.start_line, symbol.end_line
+            ));
+        }
+        output
+            .push_str("\nPass start_line/end_line for a range, or full=true for the whole file.\n");
+        Some(output)
     }
 
     pub async fn find_references(
@@ -5672,6 +5851,23 @@ impl CodeIntelEngine {
             })
             .unwrap_or_default();
 
+        // Same threshold as the first index pass, which indexes every source
+        // when the manifest is missing or covers too few of them.
+        let covered = indexed
+            .iter()
+            .filter(|rel| compiled.contains(&canon_repo.join(rel)))
+            .count();
+        if covered * 100 < indexed.len() * self.compile_commands_min_coverage_pct(repo_path) {
+            warn!(
+                "compile_commands.json covers only {}/{} indexed C sources of {}; \
+                 keeping them indexed",
+                covered,
+                indexed.len(),
+                repo_name
+            );
+            return 0;
+        }
+
         let mut upserts: Vec<FileMetadata> = Vec::new();
         let mut deletes: Vec<PathBuf> = Vec::new();
 
@@ -6319,7 +6515,10 @@ impl CodeIntelEngine {
             )
         })?;
 
-        let (history, method) = git_repo.symbol_history(&paths, symbol, max_commits)?;
+        let mut line_ranges = self.symbol_line_ranges(&repo_key, symbol);
+        line_ranges.retain(|(file, _)| paths.contains(file));
+        let (history, method) =
+            git_repo.symbol_history(&paths, &line_ranges, symbol, max_commits)?;
         let mut output = git_repo.history_markdown(&history);
         output.push_str(&format!("\n**Method**: {}\n", method));
         if path.is_empty() {
@@ -6332,21 +6531,40 @@ impl CodeIntelEngine {
 
     /// Repo-relative files where `symbol` is indexed.
     fn symbol_files(&self, repo_key: &str, symbol: &str) -> Vec<String> {
-        let Some(symbols) = self.symbols.get(repo_key) else {
-            return Vec::new();
-        };
-        let mut files: Vec<String> = symbols
-            .value()
-            .iter()
-            .filter(|indexed| indexed.name == symbol)
-            .map(|indexed| indexed.file_path.clone())
+        let mut files: Vec<String> = self
+            .symbol_line_ranges(repo_key, symbol)
+            .into_iter()
+            .map(|(file, _)| file)
             .collect();
         files.sort();
         files.dedup();
         files
     }
 
+    /// Repo-relative file and lines of every indexed definition of `symbol`.
+    fn symbol_line_ranges(
+        &self,
+        repo_key: &str,
+        symbol: &str,
+    ) -> Vec<(String, std::ops::RangeInclusive<usize>)> {
+        let Some(symbols) = self.symbols.get(repo_key) else {
+            return Vec::new();
+        };
+        symbols
+            .value()
+            .iter()
+            .filter(|indexed| indexed.name == symbol)
+            .map(|indexed| {
+                (
+                    indexed.file_path.clone(),
+                    indexed.start_line..=indexed.end_line,
+                )
+            })
+            .collect()
+    }
+
     /// Get the diff for a specific commit
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_commit_diff(
         &self,
         repo: &str,
@@ -6355,6 +6573,7 @@ impl CodeIntelEngine {
         path: Option<&str>,
         max_bytes: Option<usize>,
         context_lines: Option<usize>,
+        function_context: bool,
     ) -> Result<String> {
         let repo_key = self.resolve_repo(repo)?;
         // A commit's path is a pathspec, not a file that has to exist now: the
@@ -6370,7 +6589,7 @@ impl CodeIntelEngine {
             )
         })?;
 
-        let diff = git_repo.commit_diff(commit, base, path, context_lines)?;
+        let diff = git_repo.commit_diff(commit, base, path, context_lines, function_context)?;
         let files = split_diff_by_file(&diff);
 
         let mut output = String::new();
@@ -6562,9 +6781,17 @@ impl CodeIntelEngine {
         &self,
         repo: &str,
         days: u32,
+        since: Option<&str>,
+        branch: Option<&str>,
+        paths: &[String],
         window: response_budget::ListWindow,
     ) -> Result<String> {
         let repo_key = self.resolve_repo(repo)?;
+        // A path the commits deleted is gone from the working tree, so check
+        // containment only.
+        for path in paths {
+            validate_pathspec(path)?;
+        }
         let git_repo = self.git_repos.get(&repo_key).ok_or_else(|| {
             anyhow!(
                 "Git not available for {}. Enable with --git flag.",
@@ -6572,10 +6799,13 @@ impl CodeIntelEngine {
             )
         })?;
 
-        let changes = git_repo.recent_changes(days)?;
+        let changes = git_repo.recent_changes(days, since, branch, paths)?;
 
         let mut output = String::new();
-        output.push_str(&format!("# Recent Changes (last {} days)\n\n", days));
+        match since {
+            Some(since) => output.push_str(&format!("# Recent Changes (since {})\n\n", since)),
+            None => output.push_str(&format!("# Recent Changes (last {} days)\n\n", days)),
+        }
         // GitRepo::recent_changes stops reading at MAX_LOG_COMMITS, so a count
         // equal to it may be a lower bound.
         let at_least = if changes.len() >= crate::git::MAX_LOG_COMMITS {
@@ -7375,7 +7605,7 @@ impl CodeIntelEngine {
 
         let repo = self.resolve_repo(repo)?;
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -7497,7 +7727,7 @@ impl CodeIntelEngine {
             ));
         }
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -7530,6 +7760,23 @@ impl CodeIntelEngine {
                 repo
             )
         })?;
+
+        // "Found 0 callers" for a name the index lacks reads as an uncalled function.
+        let is_indexed_symbol = self.symbols.get(&repo).is_some_and(|symbols| {
+            symbols
+                .iter()
+                .any(|s| s.name == function || s.qualified_name.as_deref() == Some(function))
+        });
+        if call_graph.keys_for_query(function).is_empty()
+            && !is_indexed_symbol
+            && call_graph.get_callers(function).is_empty()
+        {
+            return Err(anyhow!(
+                "Symbol '{}' not found in repository '{}'.",
+                function,
+                repo
+            ));
+        }
 
         let mut output = String::new();
         output.push_str(&format!("# Callers of `{}`\n\n", function));
@@ -7710,7 +7957,7 @@ impl CodeIntelEngine {
             ));
         }
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -7807,7 +8054,7 @@ impl CodeIntelEngine {
     pub async fn find_call_path(&self, repo: &str, from: &str, to: &str) -> Result<String> {
         let repo = self.resolve_repo(repo)?;
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -7846,7 +8093,7 @@ impl CodeIntelEngine {
     pub async fn get_complexity(&self, repo: &str, function: &str) -> Result<String> {
         let repo = self.resolve_repo(repo)?;
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -7915,7 +8162,7 @@ impl CodeIntelEngine {
         let exclude_tests = exclude_tests.unwrap_or(false);
         let repo = self.resolve_repo(repo)?;
 
-        if !self.is_fully_initialized() {
+        if !self.call_graph_ready(&repo) {
             return Err(anyhow!(
                 "Call graph not yet available — initialization in progress. \
                  Please retry in a moment."
@@ -9590,8 +9837,9 @@ async fn build_definition_map(
                     .par_iter()
                     .filter_map(|file| {
                         let stamp = crate::persist::file_stamp(file)?;
-                        let content = std::fs::read_to_string(file).ok()?;
-                        let definitions = parser.definition_names(file, &content).ok()?;
+                        let content = std::fs::read_to_string(file).unwrap_or_default();
+                        let definitions =
+                            parser.definition_names(file, &content).unwrap_or_default();
                         let relative = file
                             .strip_prefix(&root)
                             .unwrap_or(file)
@@ -10173,6 +10421,16 @@ fn degraded_note(call_graph: &CallGraph) -> String {
     }
 }
 
+/// True when the hover of a type shows an empty `{ }` body: a C language
+/// server can print it for a struct that has fields.
+fn hover_hides_type_body(kind: &SymbolKind, hover_text: &str) -> bool {
+    kind.is_data_structure()
+        && hover_text
+            .split('{')
+            .skip(1)
+            .any(|after_brace| after_brace.trim_start().starts_with('}'))
+}
+
 /// Note naming every other real (body-having) definition of a symbol name,
 /// so a caller who only sees get_symbol_definition's rank-picked winner
 /// still learns a stub or an alternate implementation exists elsewhere
@@ -10698,19 +10956,32 @@ fn render_provenance(
 /// lines are retained in `line_conflicts`. A symbol no prior backend saw is
 /// inserted standalone (genuine overloads stay separate).
 fn merge_symbols(existing: &mut Vec<Symbol>, incoming: Vec<Symbol>, source: SourceSet) {
+    // A scan of `existing` per incoming symbol is quadratic in the symbols of a file.
+    let mut by_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (index, sym) in existing.iter().enumerate() {
+        by_name
+            .entry((sym.name.clone(), sym.file_path.clone()))
+            .or_default()
+            .push(index);
+    }
     for inc in incoming {
-        let best = existing
-            .iter_mut()
-            .filter(|sym| sym.name == inc.name && sym.file_path == inc.file_path)
-            .filter(|sym| sym.start_line.abs_diff(inc.start_line) <= SYMBOL_MATCH_WINDOW)
-            .min_by_key(|sym| sym.start_line.abs_diff(inc.start_line));
+        let key = (inc.name.clone(), inc.file_path.clone());
+        let candidates = by_name.entry(key).or_default();
+        let best = candidates
+            .iter()
+            .copied()
+            .filter(|&index| {
+                existing[index].start_line.abs_diff(inc.start_line) <= SYMBOL_MATCH_WINDOW
+            })
+            .min_by_key(|&index| existing[index].start_line.abs_diff(inc.start_line));
 
         match best {
-            Some(sym) => fold_symbol(sym, inc, source),
+            Some(index) => fold_symbol(&mut existing[index], inc, source),
             None => {
                 let mut sym = inc;
                 sym.confirmed_by = source;
                 sym.line_conflicts = Vec::new();
+                candidates.push(existing.len());
                 existing.push(sym);
             }
         }
@@ -10801,6 +11072,23 @@ mod tests {
         std::fs::write(path, content).unwrap();
     }
 
+    #[test]
+    fn test_hover_with_empty_struct_body_is_left_out() {
+        let empty_body = "struct widget\n\nSize: 16 bytes\n\nstruct widget\n{\n}";
+        let full_body = "struct widget\n{\n    int count;\n}";
+
+        assert!(hover_hides_type_body(&SymbolKind::Struct, empty_body));
+        assert!(hover_hides_type_body(
+            &SymbolKind::Struct,
+            "struct widget { }"
+        ));
+        assert!(!hover_hides_type_body(&SymbolKind::Struct, full_body));
+        assert!(!hover_hides_type_body(
+            &SymbolKind::Function,
+            "int f(int x = {})"
+        ));
+    }
+
     /// Run a git command in `dir`, asserting success. gpg signing is disabled
     /// and identity is set via env so the test does not depend on global config.
     fn run_git(dir: &Path, args: &[&str]) {
@@ -10844,6 +11132,56 @@ mod tests {
         assert!(!is_merge_conflict_artifact(Path::new(
             "src/backup_service.c"
         )));
+    }
+
+    /// git finds no function at an indented line, so a method body edit
+    /// needs the indexed lines of the method.
+    #[tokio::test]
+    async fn get_symbol_history_follows_an_indented_method() {
+        let dir = TempDir::new().unwrap();
+        let repo_path = dir.path();
+        run_git(repo_path, &["init", "-q"]);
+        let source = "pub struct XyzType;\n\n\
+                      impl XyzType {\n    \
+                      pub fn xyz_method(&self) -> u32 {\n        1\n    }\n}\n\n\
+                      pub fn xyz_other() -> u32 {\n    5\n}\n";
+        write_file(&repo_path.join("xyz.rs"), source);
+        run_git(repo_path, &["add", "xyz.rs"]);
+        run_git(repo_path, &["commit", "-q", "-m", "add xyz_method"]);
+        let source = source.replace("        1\n", "        2\n");
+        write_file(&repo_path.join("xyz.rs"), &source);
+        run_git(
+            repo_path,
+            &["commit", "-qa", "-m", "edit the xyz_method body"],
+        );
+        let source = source.replace("    5\n", "    6\n");
+        write_file(&repo_path.join("xyz.rs"), &source);
+        run_git(
+            repo_path,
+            &["commit", "-qa", "-m", "edit the xyz_other body"],
+        );
+
+        let temp = TempDir::new().unwrap();
+        let engine = CodeIntelEngine::with_options(
+            temp.path().join("index"),
+            vec![repo_path.to_path_buf()],
+            EngineOptions {
+                git_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(repo_path).unwrap();
+
+        let output = engine
+            .get_symbol_history(&repo_key, "", "xyz_method", 10)
+            .await
+            .unwrap();
+        assert!(output.contains("**Method**: git log -L"), "{output}");
+        assert!(output.contains("edit the xyz_method body"), "{output}");
+        assert!(!output.contains("edit the xyz_other body"), "{output}");
     }
 
     /// A branch far ahead of its upstream, with a large working tree, used
@@ -10935,7 +11273,14 @@ mod tests {
         let repo_arg = repo.to_str().unwrap();
 
         let first = engine
-            .get_recent_changes(repo_arg, 7, response_budget::ListWindow::new(0, 20))
+            .get_recent_changes(
+                repo_arg,
+                7,
+                None,
+                None,
+                &[],
+                response_budget::ListWindow::new(0, 20),
+            )
             .await
             .unwrap();
         assert!(first.contains("Found 25 commits"), "output: {first}");
@@ -10944,14 +11289,28 @@ mod tests {
         assert!(first.contains("offset=20"), "output: {first}");
 
         let rest = engine
-            .get_recent_changes(repo_arg, 7, response_budget::ListWindow::new(20, 20))
+            .get_recent_changes(
+                repo_arg,
+                7,
+                None,
+                None,
+                &[],
+                response_budget::ListWindow::new(20, 20),
+            )
             .await
             .unwrap();
         assert_eq!(rest.matches("xyz step").count(), 5, "output: {rest}");
         assert!(!rest.contains("Showing"), "output: {rest}");
 
         let all = engine
-            .get_recent_changes(repo_arg, 7, response_budget::ListWindow::new(0, 0))
+            .get_recent_changes(
+                repo_arg,
+                7,
+                None,
+                None,
+                &[],
+                response_budget::ListWindow::new(0, 0),
+            )
             .await
             .unwrap();
         assert_eq!(all.matches("xyz step").count(), 25, "output: {all}");
@@ -11238,7 +11597,7 @@ similarity index 90%
         let repo_arg = repo.to_str().unwrap();
 
         let diff = engine
-            .get_commit_diff(repo_arg, "HEAD", None, None, None, None)
+            .get_commit_diff(repo_arg, "HEAD", None, None, None, None, false)
             .await
             .unwrap();
         assert!(diff.contains("**Files changed**: 3"), "diff was: {}", diff);
@@ -11251,14 +11610,22 @@ similarity index 90%
 
         // The deleted file is gone from the working tree; its diff is not.
         let deleted = engine
-            .get_commit_diff(repo_arg, "HEAD", None, Some("test_ctests.py"), None, None)
+            .get_commit_diff(
+                repo_arg,
+                "HEAD",
+                None,
+                Some("test_ctests.py"),
+                None,
+                None,
+                false,
+            )
             .await
             .unwrap();
         assert!(deleted.contains("-import pytest"), "diff was: {}", deleted);
 
         // A caller comparing two commits in one answer asks for less.
         let capped = engine
-            .get_commit_diff(repo_arg, "HEAD", None, None, Some(6 * 1024), None)
+            .get_commit_diff(repo_arg, "HEAD", None, None, Some(6 * 1024), None, false)
             .await
             .unwrap();
         assert!(capped.len() < diff.len(), "max_bytes did not shrink");
@@ -11296,7 +11663,7 @@ similarity index 90%
         let repo_arg = repo.to_str().unwrap();
 
         let combined = engine
-            .get_commit_diff(repo_arg, "HEAD", Some("HEAD~2"), None, None, None)
+            .get_commit_diff(repo_arg, "HEAD", Some("HEAD~2"), None, None, None, false)
             .await
             .unwrap();
         assert!(
@@ -11316,6 +11683,7 @@ similarity index 90%
                 Some("xyz_b.txt"),
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -11325,7 +11693,7 @@ similarity index 90%
         );
 
         let bad = engine
-            .get_commit_diff(repo_arg, "HEAD", Some("-x"), None, None, None)
+            .get_commit_diff(repo_arg, "HEAD", Some("-x"), None, None, None, false)
             .await;
         assert!(bad.is_err());
     }
@@ -11730,6 +12098,36 @@ similarity index 90%
         );
     }
 
+    /// Regression: a submodule path answered "Repository not found" although
+    /// the parent repo's index holds the submodule's sources.
+    #[tokio::test]
+    async fn resolve_repo_maps_a_submodule_to_its_parent_repo() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let submodule = repo.join("xyz_sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(
+            &repo.join(".gitmodules"),
+            "[submodule \"xyz_sub\"]\n\tpath = xyz_sub\n\turl = ../xyz_sub\n",
+        );
+        write_file(&submodule.join(".git"), "gitdir: ../.git/modules/xyz_sub\n");
+        let engine = CodeIntelEngine::new(temp.path().join("index"), vec![repo.clone()])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            engine.resolve_repo(&submodule.to_string_lossy()).unwrap(),
+            canonical_repo_key(&repo).unwrap()
+        );
+        let submodule_key = engine
+            .register_unknown_repo(&submodule.to_string_lossy())
+            .unwrap();
+        assert_eq!(
+            engine.resolve_repo(&submodule.to_string_lossy()).unwrap(),
+            submodule_key
+        );
+    }
+
     /// Regression: a search naming two identifiers answered with one file that
     /// had them and four that had neither — the tokenizer indexes an
     /// identifier's parts, so a file using the common parts matched.
@@ -11895,7 +12293,14 @@ similarity index 90%
             .await
             .unwrap();
         let out = engine
-            .get_file(repo.to_str().unwrap(), "big.c", Some(1), Some(5000), None)
+            .get_file(
+                repo.to_str().unwrap(),
+                "big.c",
+                Some(1),
+                Some(5000),
+                None,
+                false,
+            )
             .await
             .unwrap();
 
@@ -11935,7 +12340,7 @@ similarity index 90%
         let repo = repo.to_str().unwrap();
 
         let past_eof = engine
-            .get_file(repo, "short.c", Some(99000), Some(99010), None)
+            .get_file(repo, "short.c", Some(99000), Some(99010), None, false)
             .await
             .unwrap_err()
             .to_string();
@@ -11945,7 +12350,7 @@ similarity index 90%
         );
 
         let reversed = engine
-            .get_file(repo, "short.c", Some(3), Some(1), None)
+            .get_file(repo, "short.c", Some(3), Some(1), None, false)
             .await
             .unwrap_err()
             .to_string();
@@ -11956,10 +12361,60 @@ similarity index 90%
 
         // The bounds a short file does satisfy still answer.
         let clamped = engine
-            .get_file(repo, "short.c", Some(2), Some(99), None)
+            .get_file(repo, "short.c", Some(2), Some(99), None, false)
             .await
             .unwrap();
         assert!(clamped.contains("Lines 2-3 of 3"), "{clamped}");
+    }
+
+    /// A long file read without a line range answers with its symbol outline,
+    /// so the caller asks for the range it needs instead of the whole file.
+    #[tokio::test]
+    async fn get_file_returns_an_outline_for_a_long_file() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let mut long_file = String::from("int xyz_fn(int a)\n{\n\treturn a;\n}\n");
+        for n in 5..=496 {
+            long_file.push_str(&format!("/* filler {} */\n", n));
+        }
+        long_file.push_str("int xyz_other(int b)\n{\n\treturn b;\n}\n");
+        write_file(&repo.join("xyz.c"), &long_file);
+        write_file(
+            &repo.join("short.c"),
+            "int xyz_short(void)\n{\n\treturn 0;\n}\n",
+        );
+
+        let engine = CodeIntelEngine::new(temp.path().join("index"), vec![repo.clone()])
+            .await
+            .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let outline = engine
+            .get_file(&repo_key, "xyz.c", None, None, None, false)
+            .await
+            .unwrap();
+        assert!(outline.contains("500 lines"), "{outline}");
+        assert!(outline.contains("Function xyz_fn 1-4"), "{outline}");
+        assert!(outline.contains("Function xyz_other 497-500"), "{outline}");
+        assert!(outline.contains("full=true"), "{outline}");
+        assert!(
+            !outline.contains("filler"),
+            "outline must not carry the content: {outline}"
+        );
+
+        let full = engine
+            .get_file(&repo_key, "xyz.c", None, None, None, true)
+            .await
+            .unwrap();
+        assert!(full.contains("filler 250"), "{full}");
+
+        let short = engine
+            .get_file(&repo_key, "short.c", None, None, None, false)
+            .await
+            .unwrap();
+        assert!(short.contains("return 0;"), "{short}");
     }
 
     /// The lease is what a query consults to decide between answering and
@@ -12010,7 +12465,7 @@ similarity index 90%
         let waited = std::time::Instant::now();
         let err = engine.reindex(Some(&repo_key)).await.unwrap_err();
         assert!(
-            waited.elapsed() < std::time::Duration::from_secs(10),
+            waited.elapsed() < INDEX_LEASE_GRACE + std::time::Duration::from_secs(5),
             "blocked instead of returning EAGAIN: {:?}",
             waited.elapsed()
         );
@@ -12479,6 +12934,127 @@ similarity index 90%
             history.contains("add lib.rs"),
             "history of the adopted repo: {history}"
         );
+    }
+
+    #[tokio::test]
+    async fn callers_answer_once_the_asked_repo_finished_its_startup_pass() {
+        let temp = TempDir::new().unwrap();
+        let indexed = temp.path().join("indexed");
+        let waiting = temp.path().join("waiting");
+        for repo in [&indexed, &waiting] {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            write_file(
+                &repo.join("lib.rs"),
+                "pub fn target() {}\npub fn caller() { target(); }\n",
+            );
+        }
+        let engine = Arc::new(
+            CodeIntelEngine::with_options(
+                temp.path().join("index"),
+                vec![indexed.clone(), waiting.clone()],
+                EngineOptions {
+                    call_graph_enabled: true,
+                    ..EngineOptions::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let indexed_key = engine.resolve_repo(indexed.to_str().unwrap()).unwrap();
+        let waiting_key = engine.resolve_repo(waiting.to_str().unwrap()).unwrap();
+
+        // The query lease keeps complete_initialization() waiting before the second repo.
+        let lease = engine.try_query_lease(&waiting_key).await.unwrap();
+        let initialization = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.complete_initialization().await }
+        });
+        let callers = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let window = response_budget::ListWindow::new(0, 0);
+                let answer = engine
+                    .get_callers(&indexed_key, "target", false, 1, None, window)
+                    .await;
+                if let Ok(callers) = answer {
+                    return callers;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("get_callers refused a repo whose startup pass had finished");
+        assert!(callers.contains("caller"), "{callers}");
+        assert!(!engine.is_fully_initialized());
+
+        drop(lease);
+        initialization.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_repo_answers_find_symbols_during_its_startup_pass() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        write_file(
+            &repo.join("lib.rs"),
+            "pub fn xyz_target() {}\npub fn xyz_caller() { xyz_target(); }\n",
+        );
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        let open_engine = || {
+            CodeIntelEngine::with_options(
+                temp.path().join("index"),
+                vec![repo.clone()],
+                EngineOptions {
+                    persist_enabled: true,
+                    call_graph_enabled: true,
+                    ..EngineOptions::default()
+                },
+            )
+        };
+        let first = open_engine().await.unwrap();
+        first.complete_initialization().await.unwrap();
+        drop(first);
+
+        let engine = Arc::new(open_engine().await.unwrap());
+        let repo_key = canonical_repo_key(&repo).unwrap();
+        let registry = crate::tool_handlers::ToolRegistry::new();
+
+        // The query lease keeps complete_initialization() queued on the write lease.
+        let lease = engine.try_query_lease(&repo_key).await.unwrap();
+        let initialization = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.complete_initialization().await }
+        });
+        while engine.index_lease(&repo_key).try_read().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let symbols = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            registry.dispatch(
+                "find_symbols",
+                &engine,
+                serde_json::json!({ "repo": repo_key, "pattern": "xyz_target" }),
+            ),
+        )
+        .await
+        .expect("find_symbols waited for the startup pass")
+        .unwrap();
+        assert!(symbols.contains("xyz_target"), "{symbols}");
+        let callers = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            registry.dispatch(
+                "get_callers",
+                &engine,
+                serde_json::json!({ "repo": repo_key, "function": "xyz_target" }),
+            ),
+        )
+        .await;
+        assert!(callers.is_err(), "get_callers answered: {callers:?}");
+
+        drop(lease);
+        initialization.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -13373,6 +13949,68 @@ similarity index 90%
     }
 
     #[tokio::test]
+    async fn deleted_compile_commands_keeps_c_sources_indexed() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let names = ["a.c", "b.c", "c.c", "d.c", "e.c"];
+        for name in names {
+            write_file(
+                &repo.join(name),
+                &format!(
+                    "int {}(struct widget *w) {{ return w->widget_count; }}\n",
+                    name.replace('.', "_")
+                ),
+            );
+        }
+        let entries: Vec<String> = names
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"directory": "{}", "command": "cc -c {}", "file": "{}"}}"#,
+                    repo.display(),
+                    name,
+                    repo.join(name).canonicalize().unwrap().display()
+                )
+            })
+            .collect();
+        let cdb = repo.join("compile_commands.json");
+        write_file(&cdb, &format!("[{}]", entries.join(",")));
+
+        let engine = CodeIntelEngine::with_options(
+            tmp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                use_compile_commands: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+        let output = engine
+            .find_symbol_usages(&repo_key, "widget_count", true, None)
+            .await
+            .unwrap();
+        assert!(output.contains("a.c"), "a.c not indexed:\n{output}");
+
+        std::fs::remove_file(&cdb).unwrap();
+        let deleted = crate::persist::FileChange {
+            path: repo.canonicalize().unwrap().join("compile_commands.json"),
+            change_type: crate::persist::ChangeType::Deleted,
+        };
+        engine.process_file_changes(&[deleted]).await.unwrap();
+
+        let output = engine
+            .find_symbol_usages(&repo_key, "widget_count", true, None)
+            .await
+            .unwrap();
+        for name in names {
+            assert!(output.contains(name), "{name} lost its usage:\n{output}");
+        }
+    }
+
+    #[tokio::test]
     async fn file_pattern_bare_name_matches_any_depth_and_bad_glob_is_an_error() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path();
@@ -13769,5 +14407,34 @@ similarity index 90%
             "RSS went from {peak} to {after} bytes, only {released} returned"
         );
         drop(kept);
+    }
+
+    // A file of an unsupported type or with non-UTF-8 content is stamped with no definitions.
+    #[tokio::test]
+    async fn definition_map_stamps_unsupported_files() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        write_file(&repo.join("a.c"), "int alpha_fn(void) { return 1; }\n");
+        write_file(&repo.join("notes.txt"), "plain notes\n");
+        std::fs::write(repo.join("logo.gif"), [0x47, 0x49, 0x46, 0xff, 0xfe]).unwrap();
+        let files = vec![
+            repo.join("a.c"),
+            repo.join("notes.txt"),
+            repo.join("logo.gif"),
+        ];
+        let store = Arc::new(crate::persist::IndexStore::new(temp.path().join("idx")).unwrap());
+        let parser = Arc::new(LanguageParser::new().unwrap());
+
+        let first = build_definition_map(
+            Arc::clone(&store),
+            Arc::clone(&parser),
+            repo.clone(),
+            "repo".to_string(),
+            files.clone(),
+        )
+        .await;
+        assert!(first);
+        let second = build_definition_map(store, parser, repo, "repo".to_string(), files).await;
+        assert!(!second, "second build must find nothing changed");
     }
 }
