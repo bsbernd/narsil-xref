@@ -777,75 +777,83 @@ impl CodeIntelEngine {
         let mut loaded_repos: Vec<String> = Vec::new();
         if options.persist_enabled {
             if let Some(ref store) = engine.index_store {
-                for repo_path in &expanded_repos {
-                    if let Ok(persisted) = store.load_repo(repo_path) {
-                        if !persisted.files.is_empty() {
-                            let repo_name = match canonical_repo_key(repo_path) {
-                                Ok(k) => k,
-                                Err(e) => {
-                                    warn!("Skipping cached repo {:?}: {}", repo_path, e);
-                                    continue;
-                                }
-                            };
-
-                            // Load symbols from persisted index
-                            let symbols: Vec<Symbol> = persisted
-                                .files
-                                .values()
-                                .flat_map(|f| f.symbols.clone())
-                                .collect();
-
-                            info!(
-                                "Loaded {} symbols from persisted index for {}",
-                                symbols.len(),
-                                repo_name
-                            );
-
-                            // Calculate metadata from persisted data
-                            let mut languages: HashMap<String, LanguageStats> = HashMap::new();
-                            let mut total_lines = 0;
-
-                            for file_meta in persisted.files.values() {
-                                let ext = file_meta
-                                    .path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .unwrap_or("unknown");
-                                let lang = ext_to_language(ext);
-                                let stats = languages.entry(lang).or_default();
-                                stats.file_count += 1;
-                                stats.byte_count += file_meta.size as usize;
-                                // Estimate lines from symbols
-                                let max_line = file_meta
-                                    .symbols
-                                    .iter()
-                                    .map(|s| s.end_line)
-                                    .max()
-                                    .unwrap_or(0);
-                                stats.line_count += max_line;
-                                total_lines += max_line;
-                            }
-
-                            let metadata = RepoMetadata {
-                                name: repo_name.clone(),
-                                path: repo_path.clone(),
-                                file_count: persisted.files.len(),
-                                total_lines,
-                                languages,
-                                last_indexed: SystemTime::UNIX_EPOCH
-                                    + std::time::Duration::from_secs(persisted.updated_at),
-                                head_hash: persisted.head_hash.clone(),
-                                cdb_hash: persisted.cdb_hash.clone(),
-                                cdb_head_hash: persisted.cdb_head_hash.clone(),
-                                options_hash: persisted.options_hash.clone(),
-                                logic_version: persisted.logic_version,
-                            };
-
-                            engine.repos.insert(repo_name.clone(), metadata);
-                            engine.symbols.insert(repo_name.clone(), symbols);
-                            loaded_repos.push(repo_name);
+                // The stores are independent files, and reading the largest
+                // ones one after another delays the start of indexing.
+                let cached: Vec<(String, RepoMetadata, Vec<Symbol>)> = expanded_repos
+                    .par_iter()
+                    .filter_map(|repo_path| {
+                        let persisted = store.load_repo(repo_path).ok()?;
+                        if persisted.files.is_empty() {
+                            return None;
                         }
-                    }
+                        let repo_name = match canonical_repo_key(repo_path) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                warn!("Skipping cached repo {:?}: {}", repo_path, e);
+                                return None;
+                            }
+                        };
+
+                        // Load symbols from persisted index
+                        let symbols: Vec<Symbol> = persisted
+                            .files
+                            .values()
+                            .flat_map(|f| f.symbols.clone())
+                            .collect();
+
+                        info!(
+                            "Loaded {} symbols from persisted index for {}",
+                            symbols.len(),
+                            repo_name
+                        );
+
+                        // Calculate metadata from persisted data
+                        let mut languages: HashMap<String, LanguageStats> = HashMap::new();
+                        let mut total_lines = 0;
+
+                        for file_meta in persisted.files.values() {
+                            let ext = file_meta
+                                .path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("unknown");
+                            let lang = ext_to_language(ext);
+                            let stats = languages.entry(lang).or_default();
+                            stats.file_count += 1;
+                            stats.byte_count += file_meta.size as usize;
+                            // Estimate lines from symbols
+                            let max_line = file_meta
+                                .symbols
+                                .iter()
+                                .map(|s| s.end_line)
+                                .max()
+                                .unwrap_or(0);
+                            stats.line_count += max_line;
+                            total_lines += max_line;
+                        }
+
+                        let metadata = RepoMetadata {
+                            name: repo_name.clone(),
+                            path: repo_path.clone(),
+                            file_count: persisted.files.len(),
+                            total_lines,
+                            languages,
+                            last_indexed: SystemTime::UNIX_EPOCH
+                                + std::time::Duration::from_secs(persisted.updated_at),
+                            head_hash: persisted.head_hash.clone(),
+                            cdb_hash: persisted.cdb_hash.clone(),
+                            cdb_head_hash: persisted.cdb_head_hash.clone(),
+                            options_hash: persisted.options_hash.clone(),
+                            logic_version: persisted.logic_version,
+                        };
+
+                        Some((repo_name, metadata, symbols))
+                    })
+                    .collect();
+                for (repo_name, metadata, symbols) in cached {
+                    engine.repos.insert(repo_name.clone(), metadata);
+                    engine.symbols.insert(repo_name.clone(), symbols);
+                    loaded_repos.push(repo_name);
                 }
             }
         }
