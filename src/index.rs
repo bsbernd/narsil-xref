@@ -391,6 +391,15 @@ pub fn spawn_idle_repo_sweep(engine: Arc<CodeIntelEngine>) -> tokio::sync::broad
 /// update is one busy window, not a race renewed per file batch.
 type IndexLease = Arc<tokio::sync::RwLock<()>>;
 
+/// The read side of `lease`, or None after INDEX_LEASE_GRACE.
+async fn read_lease_within_grace(
+    lease: IndexLease,
+) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    tokio::time::timeout(INDEX_LEASE_GRACE, lease.read_owned())
+        .await
+        .ok()
+}
+
 /// Refusal handed to a query whose repo is mid-update. Retryable: the same
 /// request succeeds once the update finishes.
 #[derive(Debug)]
@@ -448,6 +457,8 @@ pub struct IndexUpdateLeases {
     _gate: tokio::sync::OwnedMutexGuard<()>,
     /// Held write leases, keyed by canonical repo path.
     leases: HashMap<String, tokio::sync::OwnedRwLockWriteGuard<()>>,
+    /// Held write sides of the symbol leases, keyed by canonical repo path.
+    symbol_leases: HashMap<String, tokio::sync::OwnedRwLockWriteGuard<()>>,
 }
 
 impl IndexUpdateLeases {
@@ -460,6 +471,18 @@ impl IndexUpdateLeases {
     /// already holds `_gate`, so acquisition order across repos added one at
     /// a time this way still cannot deadlock against another updater.
     pub async fn add(&mut self, engine: &CodeIntelEngine, repo_key: &str) {
+        self.add_keeping_symbols(engine, repo_key).await;
+        if !self.symbol_leases.contains_key(repo_key) {
+            self.symbol_leases.insert(
+                repo_key.to_string(),
+                engine.symbol_lease(repo_key).write_owned().await,
+            );
+        }
+    }
+
+    /// Like `add()`, but symbol-only queries on `repo_key` keep answering, for
+    /// an update that leaves the repo's symbols as they are.
+    pub async fn add_keeping_symbols(&mut self, engine: &CodeIntelEngine, repo_key: &str) {
         if !self.leases.contains_key(repo_key) {
             self.leases.insert(
                 repo_key.to_string(),
@@ -557,6 +580,9 @@ pub struct CodeIntelEngine {
     index_filtered_repos: DashMap<String, bool>,
     /// Per-repo index leases keyed by canonical repo path, created on first use.
     index_leases: DashMap<String, IndexLease>,
+    /// Per-repo leases of the tools that read only symbols and files, so an
+    /// update that keeps the symbols can leave those tools answering.
+    symbol_leases: DashMap<String, IndexLease>,
     /// Admits one index update at a time. Updates take several per-repo leases
     /// at once (reindex_all, a watch batch spanning repos); serializing them
     /// makes their acquisition order irrelevant. `Arc`-wrapped so the owned
@@ -768,6 +794,7 @@ impl CodeIntelEngine {
             unlisted_repo_settings,
             index_filtered_repos: DashMap::new(),
             index_leases: DashMap::new(),
+            symbol_leases: DashMap::new(),
             update_gate: Arc::new(tokio::sync::Mutex::new(())),
             shared_self: std::sync::Weak::new(),
             deferred_first_passes: parking_lot::Mutex::new(HashSet::new()),
@@ -1000,11 +1027,20 @@ impl CodeIntelEngine {
 
             if repo_path.exists() {
                 // A query landing mid-build would be answered from a repo whose
-                // symbols are still being filled in.
-                let _leases = self
-                    .index_update_leases(std::slice::from_ref(&repo_name))
-                    .await;
-                if let Err(e) = self.index_repo(repo_path).await {
+                // symbols are still being filled in. Symbols loaded from the
+                // cache with a matching fingerprint stay as they are.
+                let mut leases = self.begin_update_window().await;
+                if from_cache && !fingerprint_stale {
+                    leases.add_keeping_symbols(self, &repo_name).await;
+                } else {
+                    leases.add(self, &repo_name).await;
+                }
+                let indexed = self.index_repo(repo_path).await;
+                // index_repo() adds the symbols of newly pulled-in files. A
+                // find_symbols answer cached before that would leave them out.
+                leases.add(self, &repo_name).await;
+                self.query_cache.invalidate_for_repo(&repo_name);
+                if let Err(e) = indexed {
                     warn!("Failed to index {:?}: {}", repo_path, e);
                 } else {
                     self.indexed_repos_count.fetch_add(1, Ordering::Release);
@@ -2748,8 +2784,7 @@ impl CodeIntelEngine {
 
         // The definition map answers for every language narsil parses and needs
         // no external tool, so for a repo gtags does not index it is the only
-        // source. Consulted last, so a file gtags already named keeps its
-        // attribution and the reported counts still sum to the total.
+        // source.
         if !unresolved.is_empty() {
             if let Some(store) = &self.index_store {
                 if store.definition_stats(repo_path).is_some() {
@@ -3081,6 +3116,14 @@ impl CodeIntelEngine {
             .clone()
     }
 
+    /// The symbol lease for `repo_key`, created on first use.
+    fn symbol_lease(&self, repo_key: &str) -> IndexLease {
+        self.symbol_leases
+            .entry(repo_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
+            .clone()
+    }
+
     /// Read lease for a query against `repo_key`, or None when an index update
     /// holds — or is waiting for — the write side. None is the EAGAIN case: the
     /// caller must refuse rather than answer from an index being rebuilt.
@@ -3088,10 +3131,15 @@ impl CodeIntelEngine {
         &self,
         repo_key: &str,
     ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        let lease = self.index_lease(repo_key);
-        tokio::time::timeout(INDEX_LEASE_GRACE, lease.read_owned())
-            .await
-            .ok()
+        read_lease_within_grace(self.index_lease(repo_key)).await
+    }
+
+    /// Like `try_query_lease`, for a tool that reads only symbols and files.
+    pub async fn try_symbol_query_lease(
+        &self,
+        repo_key: &str,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        read_lease_within_grace(self.symbol_lease(repo_key)).await
     }
 
     /// Begin an update window covering no repos yet. Waits for in-flight
@@ -3104,6 +3152,7 @@ impl CodeIntelEngine {
         IndexUpdateLeases {
             _gate: gate,
             leases: HashMap::new(),
+            symbol_leases: HashMap::new(),
         }
     }
 
@@ -3131,6 +3180,7 @@ impl CodeIntelEngine {
         let mut leases = IndexUpdateLeases {
             _gate: gate,
             leases: HashMap::new(),
+            symbol_leases: HashMap::new(),
         };
         for key in repo_keys {
             tokio::time::timeout(timeout, leases.add(self, key))
@@ -3446,6 +3496,7 @@ impl CodeIntelEngine {
         // resolves anyway.
         drop(leases);
         self.index_leases.remove(&repo_key);
+        self.symbol_leases.remove(&repo_key);
 
         info!("Forgot repository {}", repo_key);
         Ok(format!("Forgot repository: {}", repo_key))
@@ -12916,6 +12967,73 @@ similarity index 90%
         .expect("get_callers refused a repo whose startup pass had finished");
         assert!(callers.contains("caller"), "{callers}");
         assert!(!engine.is_fully_initialized());
+
+        drop(lease);
+        initialization.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_repo_answers_find_symbols_during_its_startup_pass() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        write_file(
+            &repo.join("lib.rs"),
+            "pub fn xyz_target() {}\npub fn xyz_caller() { xyz_target(); }\n",
+        );
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        let open_engine = || {
+            CodeIntelEngine::with_options(
+                temp.path().join("index"),
+                vec![repo.clone()],
+                EngineOptions {
+                    persist_enabled: true,
+                    call_graph_enabled: true,
+                    ..EngineOptions::default()
+                },
+            )
+        };
+        let first = open_engine().await.unwrap();
+        first.complete_initialization().await.unwrap();
+        drop(first);
+
+        let engine = Arc::new(open_engine().await.unwrap());
+        let repo_key = canonical_repo_key(&repo).unwrap();
+        let registry = crate::tool_handlers::ToolRegistry::new();
+
+        // The query lease keeps complete_initialization() queued on the write lease.
+        let lease = engine.try_query_lease(&repo_key).await.unwrap();
+        let initialization = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.complete_initialization().await }
+        });
+        while engine.index_lease(&repo_key).try_read().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let symbols = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            registry.dispatch(
+                "find_symbols",
+                &engine,
+                serde_json::json!({ "repo": repo_key, "pattern": "xyz_target" }),
+            ),
+        )
+        .await
+        .expect("find_symbols waited for the startup pass")
+        .unwrap();
+        assert!(symbols.contains("xyz_target"), "{symbols}");
+        let callers = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            registry.dispatch(
+                "get_callers",
+                &engine,
+                serde_json::json!({ "repo": repo_key, "function": "xyz_target" }),
+            ),
+        )
+        .await;
+        assert!(callers.is_err(), "get_callers answered: {callers:?}");
 
         drop(lease);
         initialization.await.unwrap().unwrap();
