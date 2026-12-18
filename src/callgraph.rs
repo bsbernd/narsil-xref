@@ -117,15 +117,76 @@ pub struct ResolvedTarget {
     pub kind: ResolutionKind,
 }
 
+/// Role of a repo in the workspace. Governs federation treatment.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoRole {
+    Userspace, // participates in bare-name cross-repo linking
+    Kernel,    // excluded from bare-name federation; reached only via SyscallBoundary
+}
+
+/// What the boundary policy permits for a call edge between two repo roles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoundaryVerdict {
+    Allow,       // userspace<->userspace or intra-repo: ordinary edge
+    SyscallOnly, // userspace->kernel: permitted only as a SyscallEdge, never bare-name
+    Forbidden,   // kernel->userspace: no such static edge exists; drop and count
+}
+
+/// The boundary verdict for a call edge from one repo role to another.
+pub fn classify_edge(from: RepoRole, to: RepoRole) -> BoundaryVerdict {
+    use RepoRole::*;
+    match (from, to) {
+        (Userspace, Userspace) | (Kernel, Kernel) => BoundaryVerdict::Allow,
+        (Userspace, Kernel) => BoundaryVerdict::SyscallOnly,
+        (Kernel, Userspace) => BoundaryVerdict::Forbidden,
+    }
+}
+
+/// A userspace site that traps into the kernel via syscall(2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyscallEdge {
+    /// Enclosing userspace function holding the trap call.
+    pub from: SymbolLocation,
+    /// Syscall name stripped from the constant (e.g. "io_uring_enter").
+    pub syscall: String,
+    /// The __NR_*/SYS_* identifier as written at the call site.
+    pub number_symbol: String,
+    /// Kernel entry node; None only when no kernel repo is indexed.
+    pub to: Option<SymbolLocation>,
+    /// Call-site file in the caller's repo.
+    pub call_file: String,
+    /// Call-site line in the caller's repo.
+    pub call_line: usize,
+}
+
+/// The userspace<->kernel ABI boundary, keyed by syscall name.
+#[derive(Default)]
+pub struct SyscallBoundary {
+    /// Syscall name -> kernel entry node.
+    pub entries: HashMap<String, SymbolLocation>,
+    /// Caller endpoint id -> syscall sites at that caller.
+    pub sites: DashMap<String, Vec<SyscallEdge>>,
+    /// Kernel endpoint id -> sites trapping into it, for get_callers_workspace.
+    pub callers: DashMap<String, Vec<SyscallEdge>>,
+}
+
 /// Definitions and call edges that cross repo boundaries in one workspace.
 #[derive(Default)]
 pub struct WorkspaceCallGraph {
     defs: DashMap<String, Vec<SymbolLocation>>,
     outbound: DashMap<String, Vec<CrossRepoEdge>>,
     inbound: DashMap<String, Vec<CrossRepoEdge>>,
+    /// Repo key -> role; role_of defaults an absent repo to Userspace.
+    pub roles: HashMap<String, RepoRole>,
 }
 
 impl WorkspaceCallGraph {
+    /// The repo's role; a repo absent from `roles` is Userspace.
+    pub fn role_of(&self, repo: &str) -> RepoRole {
+        self.roles.get(repo).copied().unwrap_or(RepoRole::Userspace)
+    }
+
     /// The unique definition outside `from_repo` for a bare name, else None.
     pub fn resolve_external(&self, from_repo: &str, bare: &str) -> Option<ResolvedTarget> {
         let definitions = self.defs.get(bare)?;
@@ -4266,5 +4327,41 @@ void run_case(void) { probe(); }
         let resolved = ws.resolve_external("repo-a", "helper");
 
         assert!(resolved.is_none());
+    }
+
+    // A call edge between two repo roles has one of four role pairs.
+    // Classifying all four pairs.
+    // Same-role pairs Allow, userspace->kernel is SyscallOnly,
+    // kernel->userspace is Forbidden.
+    #[test]
+    fn classify_edge_maps_all_four_role_pairs() {
+        assert_eq!(
+            classify_edge(RepoRole::Userspace, RepoRole::Userspace),
+            BoundaryVerdict::Allow
+        );
+        assert_eq!(
+            classify_edge(RepoRole::Kernel, RepoRole::Kernel),
+            BoundaryVerdict::Allow
+        );
+        assert_eq!(
+            classify_edge(RepoRole::Userspace, RepoRole::Kernel),
+            BoundaryVerdict::SyscallOnly
+        );
+        assert_eq!(
+            classify_edge(RepoRole::Kernel, RepoRole::Userspace),
+            BoundaryVerdict::Forbidden
+        );
+    }
+
+    // The workspace roles map holds only repo-b, with the Kernel role.
+    // Reading the role of repo-b and of repo-a, which has no entry.
+    // repo-b reports Kernel; repo-a reports the Userspace default.
+    #[test]
+    fn role_of_reads_the_map_and_defaults_to_userspace() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.roles.insert("repo-b".to_string(), RepoRole::Kernel);
+
+        assert_eq!(ws.role_of("repo-b"), RepoRole::Kernel);
+        assert_eq!(ws.role_of("repo-a"), RepoRole::Userspace);
     }
 }

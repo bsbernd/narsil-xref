@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 
 use crate::cache::query_cache::{QueryCache, QueryCacheKey, QueryCacheStats, SearchOptions};
 use crate::cache::{AnalysisCache, AnalysisCacheKey, CacheStats};
-use crate::callgraph::{CallEdge, CallGraph, CallType};
+use crate::callgraph::{CallEdge, CallGraph, CallType, RepoRole};
 use crate::cfg;
 use crate::dfg;
 use crate::embeddings::EmbeddingEngine;
@@ -490,6 +490,29 @@ impl IndexUpdateLeases {
             );
         }
     }
+}
+
+/// Workspace federation settings from `.narsil/workspace.json` (optional).
+/// A missing or unparseable file means no manifest: every field defaults.
+#[derive(Deserialize, Default)]
+pub struct WorkspaceManifest {
+    /// Repo key -> role; a repo absent from the map is userspace.
+    #[serde(default)]
+    pub roles: HashMap<String, RepoRole>,
+    /// Repo key -> repos its bare names may resolve into, in declared order.
+    #[serde(default)]
+    pub dependencies: HashMap<String, Vec<String>>,
+}
+
+/// On-disk manifest shape with role values left untyped, so one value outside
+/// "kernel"/"userspace" is logged and skipped per entry instead of failing
+/// the whole file.
+#[derive(Deserialize, Default)]
+struct RawWorkspaceManifest {
+    #[serde(default)]
+    roles: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    dependencies: HashMap<String, Vec<String>>,
 }
 
 /// The main code intelligence engine
@@ -1119,6 +1142,58 @@ impl CodeIntelEngine {
         self.metrics.set_memory_report(memory);
 
         Ok(())
+    }
+
+    /// Load `.narsil/workspace.json` from the process working directory, the
+    /// same convention as the `.narsil.yaml` project config. A missing file
+    /// means no manifest; read and parse failures are logged and yield an
+    /// empty manifest. Role values outside "kernel"/"userspace" are logged
+    /// and skipped per entry, never silent.
+    pub fn load_workspace_manifest(&self) -> WorkspaceManifest {
+        let path = PathBuf::from(".narsil/workspace.json");
+        if !path.exists() {
+            return WorkspaceManifest::default();
+        }
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(e) => {
+                warn!(
+                    "Failed to read workspace manifest {}: {}",
+                    path.display(),
+                    e
+                );
+                return WorkspaceManifest::default();
+            }
+        };
+        let raw: RawWorkspaceManifest = match serde_json::from_str(&contents) {
+            Ok(raw) => raw,
+            Err(e) => {
+                warn!(
+                    "Failed to parse workspace manifest {}: {}",
+                    path.display(),
+                    e
+                );
+                return WorkspaceManifest::default();
+            }
+        };
+        let mut manifest = WorkspaceManifest {
+            dependencies: raw.dependencies,
+            ..Default::default()
+        };
+        for (repo, value) in raw.roles {
+            match serde_json::from_value::<RepoRole>(value) {
+                Ok(role) => {
+                    manifest.roles.insert(repo, role);
+                }
+                Err(e) => warn!(
+                    "workspace manifest {}: ignoring role for repo {}: {}",
+                    path.display(),
+                    repo,
+                    e
+                ),
+            }
+        }
+        manifest
     }
 
     /// Check if background initialization has completed
