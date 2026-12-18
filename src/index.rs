@@ -17,7 +17,8 @@ use crate::cache::query_cache::{QueryCache, QueryCacheKey, QueryCacheStats, Sear
 use crate::cache::{AnalysisCache, AnalysisCacheKey, CacheStats};
 use crate::callgraph::{
     bare_name_of, classify_edge, endpoint_id, BoundaryVerdict, CallEdge, CallGraph, CallType,
-    DropCounts, RepoRole, SymbolLocation, SyscallBoundary, SyscallEdge, WorkspaceCallGraph,
+    DropCounts, RepoRole, ResolutionKind, SymbolLocation, SyscallBoundary, SyscallEdge,
+    WorkspaceCallGraph,
 };
 use crate::cfg;
 use crate::dfg;
@@ -28,7 +29,7 @@ use crate::lsp::{LspConfig, LspManager};
 use crate::metrics::{spawn_flush_task, MemoryReport, Metrics, DEFAULT_FLUSH_INTERVAL};
 use crate::parser::LanguageParser;
 use crate::persist::{IndexStore, PersistedIndex};
-use crate::response_budget;
+use crate::response_budget::{self, ListWindow};
 use crate::search::{build_file_doc, ConcurrentSearchIndex, SearchDocument};
 use crate::streaming::StreamingConfig;
 use crate::symbols::{SourceLine, SourceSet, Symbol, SymbolKind};
@@ -571,6 +572,61 @@ fn effective_role(repo_role: RepoRole, loc: &SymbolLocation) -> RepoRole {
 enum WalkStep {
     Callees,
     Callers,
+}
+
+/// The kind of edge a workspace walk step traversed. A hit's tag cannot be
+/// recovered from its location alone — a kernel repo holds userspace code
+/// under tools/ and samples/, so repo names would mislabel those rows — so
+/// the private walk carries the kind and the public structured methods map
+/// the hits back to their location-only tuples.
+#[derive(Clone, Copy)]
+enum WalkEdgeKind {
+    Intra,
+    KernelIntra,
+    CrossRepo(ResolutionKind),
+    SyscallGateway,
+}
+
+type WorkspaceHit = (SymbolLocation, usize, WalkEdgeKind);
+type WorkspacePathHop = (SymbolLocation, Option<WalkEdgeKind>);
+
+struct WorkspaceListArgs<'a> {
+    repo: &'a str,
+    function: &'a str,
+    transitive: bool,
+    max_depth: usize,
+    exclude_tests: Option<bool>,
+    window: ListWindow,
+    step: WalkStep,
+    analysis_type: &'static str,
+    noun: &'static str,
+    tool: &'static str,
+    title: String,
+}
+
+impl WorkspaceListArgs<'_> {
+    fn effective_depth(&self) -> usize {
+        if self.transitive {
+            self.max_depth
+        } else {
+            1
+        }
+    }
+
+    fn exclude_tests(&self) -> bool {
+        self.exclude_tests.unwrap_or(false)
+    }
+}
+
+/// The intra-repo edge kind for a call whose calling side has `caller_role`:
+/// an edge out of real kernel code renders [kernel intra], any other intra
+/// edge [intra].
+fn intra_edge_kind(caller_role: RepoRole) -> WalkEdgeKind {
+    if caller_role == RepoRole::Kernel {
+        WalkEdgeKind::KernelIntra
+    } else {
+        WalkEdgeKind::Intra
+    }
 }
 
 /// The main code intelligence engine
@@ -1720,11 +1776,12 @@ impl CodeIntelEngine {
             .collect())
     }
 
-    /// Successors of `loc` for one walk step, with the boundary policy applied
-    /// and every refused edge counted into `walk_stats`. Callees reads the
-    /// per-repo calls, the outbound cross-repo edges and the syscall sites;
-    /// callers reads the called_by mirror, the inbound edges and the reverse
-    /// syscall index, whose gateway reversal enqueues the trap site's caller.
+    /// Successors of `loc` for one walk step, each with the kind of edge that
+    /// reaches it, with the boundary policy applied and every refused edge
+    /// counted into `walk_stats`. Callees reads the per-repo calls, the
+    /// outbound cross-repo edges and the syscall sites; callers reads the
+    /// called_by mirror, the inbound edges and the reverse syscall index,
+    /// whose gateway reversal enqueues the trap site's caller.
     fn workspace_successors(
         &self,
         ws: &WorkspaceCallGraph,
@@ -1732,7 +1789,7 @@ impl CodeIntelEngine {
         loc: &SymbolLocation,
         step: WalkStep,
         walk_stats: &mut DropCounts,
-    ) -> Vec<SymbolLocation> {
+    ) -> Vec<(SymbolLocation, WalkEdgeKind)> {
         let loc_role = effective_role(ws.role_of(&loc.repo), loc);
         let endpoint = endpoint_id(&loc.repo, &loc.key);
         let mut successors = Vec::new();
@@ -1753,14 +1810,16 @@ impl CodeIntelEngine {
                             walk_stats.kernel_to_user += 1;
                             continue;
                         }
-                        successors.push(candidate);
+                        successors.push((candidate, intra_edge_kind(loc_role)));
                     }
                     WalkStep::Callers => {
                         // The call runs candidate -> loc, so the verdict argues
                         // the candidate as the caller, not the traversal order.
                         let caller_role = effective_role(ws.role_of(&candidate.repo), &candidate);
                         match classify_edge(caller_role, loc_role) {
-                            BoundaryVerdict::Allow => successors.push(candidate),
+                            BoundaryVerdict::Allow => {
+                                successors.push((candidate, intra_edge_kind(caller_role)))
+                            }
                             BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
                             BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
                         }
@@ -1773,7 +1832,8 @@ impl CodeIntelEngine {
                 if let Some(edges) = ws.outbound.get(&endpoint) {
                     for edge in edges.value() {
                         match classify_edge(loc_role, ws.role_of(&edge.to.repo)) {
-                            BoundaryVerdict::Allow => successors.push(edge.to.clone()),
+                            BoundaryVerdict::Allow => successors
+                                .push((edge.to.clone(), WalkEdgeKind::CrossRepo(edge.resolved_by))),
                             BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
                             BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
                         }
@@ -1782,7 +1842,7 @@ impl CodeIntelEngine {
                 if let Some(sites) = boundary.sites.get(&endpoint) {
                     for site in sites.value() {
                         if let Some(to) = &site.to {
-                            successors.push(to.clone());
+                            successors.push((to.clone(), WalkEdgeKind::SyscallGateway));
                         }
                     }
                 }
@@ -1792,7 +1852,10 @@ impl CodeIntelEngine {
                     for edge in edges.value() {
                         let caller_role = effective_role(ws.role_of(&edge.from.repo), &edge.from);
                         match classify_edge(caller_role, loc_role) {
-                            BoundaryVerdict::Allow => successors.push(edge.from.clone()),
+                            BoundaryVerdict::Allow => successors.push((
+                                edge.from.clone(),
+                                WalkEdgeKind::CrossRepo(edge.resolved_by),
+                            )),
                             BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
                             BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
                         }
@@ -1803,7 +1866,7 @@ impl CodeIntelEngine {
                 // permitted because these edges are SyscallEdges.
                 if let Some(sites) = boundary.callers.get(&endpoint) {
                     for site in sites.value() {
-                        successors.push(site.from.clone());
+                        successors.push((site.from.clone(), WalkEdgeKind::SyscallGateway));
                     }
                 }
             }
@@ -1812,18 +1875,23 @@ impl CodeIntelEngine {
     }
 
     /// Breadth-first walk from every definition of `function` in `repo`,
-    /// stepping in `step`'s direction. The start nodes are excluded from the
-    /// result and the walk stops expanding at `max_depth`; the drop counts are
-    /// per query, kept separate from the build-time counts.
+    /// stepping in `step`'s direction over the caller's federation snapshot,
+    /// so the build-time drop counts the caller reads come from the same build
+    /// the walk traversed. The start nodes are excluded from the result and
+    /// the walk stops expanding at `max_depth`; the drop counts are per query,
+    /// kept separate from the build-time counts. Each hit carries the kind of
+    /// edge that reached it, recorded when the hit is enqueued so no start
+    /// node needs a placeholder kind; the public structured methods map the
+    /// hits back to their location-only tuples.
     fn walk_workspace(
         &self,
+        ws: &WorkspaceCallGraph,
+        boundary: &SyscallBoundary,
         repo: &str,
         function: &str,
         max_depth: usize,
         step: WalkStep,
-    ) -> Result<(Vec<(SymbolLocation, usize)>, DropCounts)> {
-        let ws = self.workspace_graph.load_full();
-        let boundary = self.syscall_boundary.load_full();
+    ) -> Result<(Vec<WorkspaceHit>, DropCounts)> {
         let starts = self.resolve_start(repo, function)?;
         let mut out = Vec::new();
         let mut walk_stats = DropCounts::default();
@@ -1835,14 +1903,13 @@ impl CodeIntelEngine {
             }
         }
         while let Some((loc, depth)) = queue.pop_front() {
-            if depth > 0 {
-                out.push((loc.clone(), depth));
-            }
             if depth >= max_depth {
                 continue;
             }
-            for next in self.workspace_successors(&ws, &boundary, &loc, step, &mut walk_stats) {
+            for (next, kind) in self.workspace_successors(ws, boundary, &loc, step, &mut walk_stats)
+            {
                 if seen.insert(endpoint_id(&next.repo, &next.key)) {
+                    out.push((next.clone(), depth + 1, kind));
                     queue.push_back((next, depth + 1));
                 }
             }
@@ -1859,7 +1926,22 @@ impl CodeIntelEngine {
         max_depth: usize,
     ) -> Result<(Vec<(SymbolLocation, usize)>, DropCounts)> {
         let repo = self.resolve_repo(repo)?;
-        self.walk_workspace(&repo, function, max_depth, WalkStep::Callees)
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (hits, walk_stats) = self.walk_workspace(
+            &ws,
+            &boundary,
+            &repo,
+            function,
+            max_depth,
+            WalkStep::Callees,
+        )?;
+        Ok((
+            hits.into_iter()
+                .map(|(loc, depth, _)| (loc, depth))
+                .collect(),
+            walk_stats,
+        ))
     }
 
     /// Mirror of get_callees_workspace over callers: per-repo called_by edges,
@@ -1873,7 +1955,98 @@ impl CodeIntelEngine {
         max_depth: usize,
     ) -> Result<(Vec<(SymbolLocation, usize)>, DropCounts)> {
         let repo = self.resolve_repo(repo)?;
-        self.walk_workspace(&repo, function, max_depth, WalkStep::Callers)
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (hits, walk_stats) = self.walk_workspace(
+            &ws,
+            &boundary,
+            &repo,
+            function,
+            max_depth,
+            WalkStep::Callers,
+        )?;
+        Ok((
+            hits.into_iter()
+                .map(|(loc, depth, _)| (loc, depth))
+                .collect(),
+            walk_stats,
+        ))
+    }
+
+    /// Shortest workspace call path from `from` in `from_repo` to `to` in
+    /// `to_repo`, walked like get_callees_workspace with predecessor tracking
+    /// over the caller's federation snapshot. None when no target definition
+    /// is reachable; a found path lists every node from the start to the
+    /// target, each paired with the kind of edge that reached it — None for
+    /// the start node, which no edge reaches.
+    fn find_call_path_workspace_kinded(
+        &self,
+        ws: &WorkspaceCallGraph,
+        boundary: &SyscallBoundary,
+        from_repo: &str,
+        from: &str,
+        to_repo: &str,
+        to: &str,
+    ) -> Result<(Option<Vec<WorkspacePathHop>>, DropCounts)> {
+        let starts = self.resolve_start(from_repo, from)?;
+        let targets: HashSet<String> = match self.call_graphs.get(to_repo) {
+            Some(graph) => graph
+                .keys_for_query(to)
+                .iter()
+                .map(|key| endpoint_id(to_repo, key))
+                .collect(),
+            None => HashSet::new(),
+        };
+        let mut walk_stats = DropCounts::default();
+        if targets.is_empty() {
+            return Ok((None, walk_stats));
+        }
+        let mut seen = HashSet::new();
+        let mut parent: HashMap<String, (String, SymbolLocation, WalkEdgeKind)> = HashMap::new();
+        let mut queue = VecDeque::new();
+        for start in starts {
+            if seen.insert(endpoint_id(&start.repo, &start.key)) {
+                queue.push_back(start);
+            }
+        }
+        let mut reached = None;
+        while let Some(loc) = queue.pop_front() {
+            let id = endpoint_id(&loc.repo, &loc.key);
+            if targets.contains(&id) {
+                reached = Some((id, loc));
+                break;
+            }
+            for (next, kind) in
+                self.workspace_successors(ws, boundary, &loc, WalkStep::Callees, &mut walk_stats)
+            {
+                let next_id = endpoint_id(&next.repo, &next.key);
+                if seen.insert(next_id.clone()) {
+                    parent.insert(next_id, (id.clone(), loc.clone(), kind));
+                    queue.push_back(next);
+                }
+            }
+        }
+        let path = reached.map(|(target_id, target_loc)| {
+            let mut hops = Vec::new();
+            let mut current = target_id;
+            let mut current_loc = target_loc;
+            loop {
+                match parent.get(&current) {
+                    Some((parent_id, parent_loc, kind)) => {
+                        hops.push((current_loc, Some(*kind)));
+                        current = parent_id.clone();
+                        current_loc = parent_loc.clone();
+                    }
+                    None => {
+                        hops.push((current_loc, None));
+                        break;
+                    }
+                }
+            }
+            hops.reverse();
+            hops
+        });
+        Ok((path, walk_stats))
     }
 
     /// Shortest workspace call path from `from` in `from_repo` to `to` in
@@ -1891,55 +2064,238 @@ impl CodeIntelEngine {
         let to_repo = self.resolve_repo(to_repo)?;
         let ws = self.workspace_graph.load_full();
         let boundary = self.syscall_boundary.load_full();
-        let starts = self.resolve_start(&from_repo, from)?;
-        let targets: HashSet<String> = match self.call_graphs.get(&to_repo) {
-            Some(graph) => graph
-                .keys_for_query(to)
-                .iter()
-                .map(|key| endpoint_id(&to_repo, key))
-                .collect(),
-            None => HashSet::new(),
-        };
-        let mut walk_stats = DropCounts::default();
-        if targets.is_empty() {
-            return Ok((None, walk_stats));
-        }
-        let mut seen = HashSet::new();
-        let mut parent: HashMap<String, (String, SymbolLocation)> = HashMap::new();
-        let mut queue = VecDeque::new();
-        for start in starts {
-            if seen.insert(endpoint_id(&start.repo, &start.key)) {
-                queue.push_back(start);
+        let (path, walk_stats) =
+            self.find_call_path_workspace_kinded(&ws, &boundary, &from_repo, from, &to_repo, to)?;
+        Ok((
+            path.map(|hops| hops.into_iter().map(|(loc, _)| loc).collect()),
+            walk_stats,
+        ))
+    }
+
+    /// The configured repos split into (ready, not ready), both sorted. A
+    /// workspace answer depends on which repos participated, so the readiness
+    /// list joins the workspace cache key and the not-ready repos are named
+    /// in the output: a partial answer must not read as complete.
+    fn workspace_readiness(&self) -> (Vec<String>, Vec<String>) {
+        let mut ready = Vec::new();
+        let mut not_ready = Vec::new();
+        for key in self.all_repo_keys() {
+            if self.call_graph_ready(&key) {
+                ready.push(key);
+            } else {
+                not_ready.push(key);
             }
         }
-        let mut reached = None;
-        while let Some(loc) = queue.pop_front() {
-            let id = endpoint_id(&loc.repo, &loc.key);
-            if targets.contains(&id) {
-                reached = Some((id, loc));
-                break;
-            }
-            for next in
-                self.workspace_successors(&ws, &boundary, &loc, WalkStep::Callees, &mut walk_stats)
+        ready.sort();
+        not_ready.sort();
+        (ready, not_ready)
+    }
+
+    /// Content fingerprint over every ready repo. A workspace page cached
+    /// under the asked repo's hash alone would be served stale after any
+    /// other repo the walk read changed.
+    fn workspace_fingerprint(&self, ready: &[String]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for repo in ready {
+            hasher.update(repo.as_bytes());
+            hasher.update(self.compute_repo_hash(repo).as_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// One workspace walk for a list-shaped tool, formatted in the engine as
+    /// tagged rows: repo, file:line, depth and the incoming edge kind per row,
+    /// then the cap footer, the not-ready repos and the drop
+    /// counts. `step` picks the walk direction; `analysis_type`, `noun` and
+    /// `tool` name the per-repo counterpart whose cache entry and footer this
+    /// answer must not collide with. `transitive` keeps its per-repo meaning:
+    /// false walks depth 1, true walks to `max_depth`. The cache discriminator
+    /// carries cross_repo, transitive, the effective depth and the sorted
+    /// readiness list, and the entry is validated against the workspace
+    /// fingerprint, so a per-repo page is never served for a workspace query,
+    /// a page walked at another depth is never served for this query, and a
+    /// partial answer is never served once more repos are ready.
+    async fn walk_cross_repo_list(&self, args: WorkspaceListArgs<'_>) -> Result<String> {
+        use crate::extract::is_test_file;
+
+        let repo = self.resolve_repo(args.repo)?;
+        let exclude_tests = args.exclude_tests();
+
+        if args.function.trim().is_empty() {
+            return Err(anyhow!(
+                "{} requires a non-empty 'function' argument (the function/symbol name)",
+                args.tool
+            ));
+        }
+
+        if !self.call_graph_ready(&repo) {
+            return Err(anyhow!(
+                "Call graph not yet available — initialization in progress. \
+                 Please retry in a moment."
+            ));
+        }
+
+        let (ready, not_ready) = self.workspace_readiness();
+        let depth = args.effective_depth();
+        let cache_key = AnalysisCacheKey::with_discriminator(
+            &repo,
+            args.analysis_type,
+            format!(
+                "cross_repo|{}|{}|{}|{}|{}|{}|{}|{}",
+                args.function,
+                args.window.offset,
+                args.window.limit,
+                exclude_tests,
+                args.transitive,
+                depth,
+                ready.join(","),
+                not_ready.join(",")
+            ),
+        );
+        let fingerprint = self.workspace_fingerprint(&ready);
+        if self.options.cache_enabled {
+            if let Some(cached) = self
+                .analysis_cache
+                .get_if_hash_matches(&cache_key, &fingerprint)
             {
-                let next_id = endpoint_id(&next.repo, &next.key);
-                if seen.insert(next_id.clone()) {
-                    parent.insert(next_id, (id.clone(), loc.clone()));
-                    queue.push_back(next);
+                return Ok(cached);
+            }
+        }
+
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (mut hits, walk_stats) =
+            self.walk_workspace(&ws, &boundary, &repo, args.function, depth, args.step)?;
+        if exclude_tests {
+            hits.retain(|(loc, _, _)| !is_test_file(&loc.file_path));
+        }
+
+        let output = format_workspace_walk(&args, &hits, &not_ready, &walk_stats, &ws.dropped);
+
+        if self.options.cache_enabled {
+            self.analysis_cache
+                .insert_with_hash(cache_key, output.clone(), Some(fingerprint));
+        }
+
+        Ok(output)
+    }
+
+    /// Callees of `function` across the workspace, formatted by
+    /// walk_cross_repo_list over the callees walk.
+    pub(crate) async fn get_callees_cross_repo(
+        &self,
+        repo: &str,
+        function: &str,
+        transitive: bool,
+        max_depth: usize,
+        exclude_tests: Option<bool>,
+        window: response_budget::ListWindow,
+    ) -> Result<String> {
+        let args = WorkspaceListArgs {
+            repo,
+            function,
+            transitive,
+            max_depth,
+            exclude_tests,
+            window,
+            step: WalkStep::Callees,
+            analysis_type: "callees_hybrid",
+            noun: "callees",
+            tool: "get_callees",
+            title: format!("Callees of `{}`", function),
+        };
+        self.walk_cross_repo_list(args).await
+    }
+
+    /// Callers of `function` across the workspace, formatted by
+    /// walk_cross_repo_list over the callers walk.
+    pub(crate) async fn get_callers_cross_repo(
+        &self,
+        repo: &str,
+        function: &str,
+        transitive: bool,
+        max_depth: usize,
+        exclude_tests: Option<bool>,
+        window: response_budget::ListWindow,
+    ) -> Result<String> {
+        let args = WorkspaceListArgs {
+            repo,
+            function,
+            transitive,
+            max_depth,
+            exclude_tests,
+            window,
+            step: WalkStep::Callers,
+            analysis_type: "callers_hybrid",
+            noun: "callers",
+            tool: "get_callers",
+            title: format!("Callers of `{}`", function),
+        };
+        self.walk_cross_repo_list(args).await
+    }
+
+    /// Workspace call path from `from` in `from_repo` to `to` in `to_repo`,
+    /// formatted with the repo, file:line and incoming edge tag of every hop.
+    /// Not cached: the per-repo find_call_path does not cache either.
+    pub(crate) async fn find_call_path_cross_repo(
+        &self,
+        from_repo: &str,
+        from: &str,
+        to_repo: &str,
+        to: &str,
+    ) -> Result<String> {
+        let from_repo = self.resolve_repo(from_repo)?;
+        let to_repo = self.resolve_repo(to_repo)?;
+
+        if !self.call_graph_ready(&from_repo) {
+            return Err(anyhow!(
+                "Call graph not yet available — initialization in progress. \
+                 Please retry in a moment."
+            ));
+        }
+
+        let (_, not_ready) = self.workspace_readiness();
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (path, walk_stats) =
+            self.find_call_path_workspace_kinded(&ws, &boundary, &from_repo, from, &to_repo, to)?;
+
+        let mut output = String::new();
+        output.push_str(&format!(
+            "# Call Path: `{}` → `{}` (workspace)\n\n",
+            from, to
+        ));
+        output.push_str(&not_ready_note(&not_ready));
+        match path {
+            Some(hops) => {
+                output.push_str(&format!("Found path with {} steps:\n\n", hops.len() - 1));
+                for (i, (loc, via)) in hops.iter().enumerate() {
+                    if i > 0 {
+                        output.push_str("  ↓\n");
+                    }
+                    let tag = match via {
+                        Some(kind) => walk_edge_tag(*kind),
+                        None => "(start)",
+                    };
+                    output.push_str(&format!(
+                        "{}. `{}` at `{}:{}` in `{}` {}\n",
+                        i + 1,
+                        bare_name_of(&loc.key),
+                        loc.file_path,
+                        loc.line,
+                        loc.repo,
+                        tag
+                    ));
                 }
             }
-        }
-        let path = reached.map(|(target_id, target_loc)| {
-            let mut path = vec![target_loc];
-            let mut current = target_id;
-            while let Some((parent_id, parent_loc)) = parent.get(&current) {
-                path.push(parent_loc.clone());
-                current = parent_id.clone();
+            None => {
+                output.push_str("*No path found between these functions.*\n");
             }
-            path.reverse();
-            path
-        });
-        Ok((path, walk_stats))
+        }
+        output.push('\n');
+        output.push_str(&workspace_counts_footer(&walk_stats, &ws.dropped));
+        Ok(output)
     }
 
     /// Check if background initialization has completed
@@ -11248,6 +11604,126 @@ fn degraded_note(call_graph: &CallGraph) -> String {
         ),
         None => String::new(),
     }
+}
+
+/// The output tag for the edge a workspace row was reached by.
+fn walk_edge_tag(kind: WalkEdgeKind) -> &'static str {
+    match kind {
+        WalkEdgeKind::Intra => "[intra]",
+        WalkEdgeKind::KernelIntra => "[kernel intra]",
+        WalkEdgeKind::CrossRepo(ResolutionKind::Unique) => "[cross-repo, Unique]",
+        WalkEdgeKind::CrossRepo(ResolutionKind::ManifestOrder) => "[cross-repo, ManifestOrder]",
+        WalkEdgeKind::SyscallGateway => "[syscall gateway]",
+    }
+}
+
+/// Note naming the repos a workspace walk could not read yet, or empty when
+/// every configured repo is ready. Without it a partial answer reads as
+/// complete.
+fn not_ready_note(not_ready: &[String]) -> String {
+    if not_ready.is_empty() {
+        return String::new();
+    }
+    format!(
+        "*Workspace walk answers from ready repos only; not yet ready: {}*\n\n",
+        not_ready.join(", ")
+    )
+}
+
+/// The drop-count footer: this walk's refused edges next to the build-time
+/// totals, under the plan's labels. Without it a dropped edge passes silent.
+fn workspace_counts_footer(walk_stats: &DropCounts, build_dropped: &DropCounts) -> String {
+    format!(
+        "(this walk: {} kernel->user, {} syscall-only; build totals: {} kernel->user, \
+         {} syscall-only-by-name, {} ambiguous, {} trap-number-not-literal)\n",
+        walk_stats.kernel_to_user,
+        walk_stats.syscall_only,
+        build_dropped.kernel_to_user,
+        build_dropped.syscall_only,
+        build_dropped.ambiguous,
+        build_dropped.trap_number_not_literal
+    )
+}
+
+/// Cap footer for a workspace walk: the follow-up call repeats cross_repo=true
+/// and the applicable walk options so paging stays on this query. `max_depth`
+/// is the effective depth, equal to the query's max_depth when transitive.
+fn workspace_cap_footer(
+    capped: &response_budget::ListCap,
+    transitive: bool,
+    max_depth: usize,
+    exclude_tests: bool,
+) -> String {
+    if capped.shown >= capped.total.saturating_sub(capped.offset) {
+        return String::new();
+    }
+    let mut query = String::from("cross_repo=true");
+    if transitive {
+        query.push_str(&format!(", transitive=true, max_depth={}", max_depth));
+    }
+    if exclude_tests {
+        query.push_str(", exclude_tests=true");
+    }
+    format!(
+        "*Showing {} of {}. Next page: {}({}, offset={}). All: {}({}, limit=0).*\n",
+        capped.shown,
+        capped.total,
+        capped.tool,
+        query,
+        capped.offset + capped.shown,
+        capped.tool,
+        query
+    )
+}
+
+/// Render a workspace walk as tagged rows — repo, file:line, depth and the
+/// incoming edge tag per row — then the cap footer, the not-ready repos and
+/// the drop counts. The footer's follow-up call keeps cross_repo=true and the
+/// applicable walk options. Without the tags a cross-repo row is
+/// indistinguishable from an intra-repo one.
+fn format_workspace_walk(
+    args: &WorkspaceListArgs<'_>,
+    hits: &[WorkspaceHit],
+    not_ready: &[String],
+    walk_stats: &DropCounts,
+    build_dropped: &DropCounts,
+) -> String {
+    let mut output = String::new();
+    output.push_str(&format!("# {} (workspace)\n\n", args.title));
+    output.push_str(&format!(
+        "Found {} workspace {} (max depth: {})\n\n",
+        hits.len(),
+        args.noun,
+        args.effective_depth()
+    ));
+    output.push_str(&not_ready_note(not_ready));
+    let (page, capped) = response_budget::cap(hits, args.window, args.tool);
+    for (loc, depth, kind) in page {
+        output.push_str(&format!(
+            "- `{}` at `{}:{}` in `{}` (depth: {}) {}\n",
+            bare_name_of(&loc.key),
+            loc.file_path,
+            loc.line,
+            loc.repo,
+            depth,
+            walk_edge_tag(*kind)
+        ));
+    }
+    if hits.is_empty() {
+        output.push_str(&format!("*No {} found.*\n", args.noun));
+    }
+    if capped.truncated() {
+        output.push('\n');
+        output.push_str(&workspace_cap_footer(
+            &capped,
+            args.transitive,
+            args.effective_depth(),
+            args.exclude_tests(),
+        ));
+    }
+    output.push('\n');
+    output.push_str(&workspace_counts_footer(walk_stats, build_dropped));
+    output
 }
 
 /// True when the hover of a type shows an empty `{ }` body: a C language

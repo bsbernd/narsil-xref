@@ -593,7 +593,8 @@ lazy_static! {
                     "max_depth": {"type": "integer", "description": "Maximum depth for transitive analysis (default: 5)"},
                     "exclude_tests": {"type": "boolean", "description": "Exclude test files (accepted, but filtering requires rebuild)"},
                     "limit": {"type": "integer", "description": "Max callers to list (default: 50; 0 = all)"},
-                    "offset": {"type": "integer", "description": "Index of the first caller to list (default: 0)"}
+                    "offset": {"type": "integer", "description": "Index of the first caller to list (default: 0)"},
+                    "cross_repo": {"type": "boolean", "description": "Walk the federated workspace call graph across repos, with repo- and boundary-tagged rows (default: false)"}
                 },
                 "required": ["repo", "function"]
             }),
@@ -618,7 +619,8 @@ lazy_static! {
                     "max_depth": {"type": "integer", "description": "Maximum depth for transitive analysis (default: 5)"},
                     "exclude_tests": {"type": "boolean", "description": "Exclude test files (accepted, but filtering requires rebuild)"},
                     "limit": {"type": "integer", "description": "Max callees to list (default: 50; 0 = all)"},
-                    "offset": {"type": "integer", "description": "Index of the first callee to list (default: 0)"}
+                    "offset": {"type": "integer", "description": "Index of the first callee to list (default: 0)"},
+                    "cross_repo": {"type": "boolean", "description": "Walk the federated workspace call graph across repos, with repo- and boundary-tagged rows (default: false)"}
                 },
                 "required": ["repo", "function"]
             }),
@@ -639,7 +641,9 @@ lazy_static! {
                 "properties": {
                     "repo": {"type": "string"},
                     "from": {"type": "string", "description": "Source function name"},
-                    "to": {"type": "string", "description": "Target function name"}
+                    "to": {"type": "string", "description": "Target function name"},
+                    "cross_repo": {"type": "boolean", "description": "Walk the federated workspace call graph across repos, tagging every hop (default: false)"},
+                    "to_repo": {"type": "string", "description": "Repo holding the target function when cross_repo is set (default: repo)"}
                 },
                 "required": ["repo", "from", "to"]
             }),

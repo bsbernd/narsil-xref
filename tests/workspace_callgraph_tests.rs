@@ -4,6 +4,7 @@
 use narsil_xref::callgraph::SymbolLocation;
 use narsil_xref::index::{CodeIntelEngine, EngineOptions};
 use narsil_xref::response_budget::{ListWindow, DEFAULT_LIST_LIMIT};
+use narsil_xref::tool_handlers::ToolRegistry;
 use std::path::Path;
 
 /// The repo key the engine indexes under: the canonical path string.
@@ -397,5 +398,349 @@ async fn workspace_walk_ignores_a_trap_with_a_variable_number() {
         !out.iter().any(|(loc, _)| loc.repo == key_k),
         "walk must not cross into K without a literal trap number: {:?}",
         keys(&out)
+    );
+}
+
+/// Args for a transitive cross_repo dispatch on `function` in `repo`; the
+/// default max_depth of 5 covers every walk these tests build.
+fn cross_repo_args(repo: &str, function: &str) -> serde_json::Value {
+    serde_json::json!({
+        "repo": repo,
+        "function": function,
+        "cross_repo": true,
+        "transitive": true,
+    })
+}
+
+/// Setup: repo A calls `helper`, which only repo B defines. Action: dispatch
+/// get_callees with cross_repo absent, false and true, then per-repo and
+/// workspace again. Checked result: the schema accepts the flag while a
+/// typo'd flag is still refused, the absent and false answers equal the
+/// direct per-repo answer byte for byte, the true answer names repo B with
+/// the [cross-repo, Unique] tag, the depth and the drop-count footer under
+/// the plan's labels, and the cache never serves one mode's page for the
+/// other mode's query.
+#[tokio::test]
+async fn cross_repo_flag_defaults_to_the_per_repo_answer() {
+    let repo_a = tempfile::TempDir::new().unwrap();
+    let repo_b = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_a.path(),
+        "a.c",
+        "int call_helper(void) { return helper(); }\n",
+    );
+    write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let key_a = repo_key(repo_a.path());
+    let key_b = repo_key(repo_b.path());
+    let registry = ToolRegistry::new();
+
+    let direct = engine
+        .get_callees(
+            &key_a,
+            "call_helper",
+            false,
+            5,
+            None,
+            ListWindow::new(0, DEFAULT_LIST_LIMIT),
+        )
+        .await
+        .expect("per-repo callees");
+    let absent = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            serde_json::json!({"repo": key_a, "function": "call_helper"}),
+        )
+        .await
+        .expect("cross_repo absent is accepted");
+    assert_eq!(
+        absent, direct,
+        "absent cross_repo must not change the answer"
+    );
+    let off = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            serde_json::json!({"repo": key_a, "function": "call_helper", "cross_repo": false}),
+        )
+        .await
+        .expect("cross_repo=false is accepted");
+    assert_eq!(off, direct, "cross_repo=false must not change the answer");
+    let typo = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            serde_json::json!({"repo": key_a, "function": "call_helper", "cross_repos": true}),
+        )
+        .await
+        .expect_err("an undeclared flag is still refused");
+    assert!(
+        typo.to_string().contains("does not take cross_repos"),
+        "{typo}"
+    );
+
+    let workspace = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            cross_repo_args(&key_a, "call_helper"),
+        )
+        .await
+        .expect("cross_repo=true is accepted");
+    assert!(
+        workspace.contains("# Callees of `call_helper` (workspace)"),
+        "{workspace}"
+    );
+    assert!(
+        workspace.contains(&key_b),
+        "workspace answer must name repo B: {workspace}"
+    );
+    assert!(workspace.contains("[cross-repo, Unique]"), "{workspace}");
+    assert!(workspace.contains("(depth: 1)"), "{workspace}");
+    assert!(
+        workspace.contains("(this walk: 0 kernel->user, 0 syscall-only; build totals:"),
+        "{workspace}"
+    );
+    assert!(workspace.contains("syscall-only-by-name"), "{workspace}");
+    assert!(workspace.contains("ambiguous"), "{workspace}");
+    assert!(workspace.contains("trap-number-not-literal"), "{workspace}");
+
+    // The cache keeps the two modes apart in either order: the per-repo query
+    // after the workspace query still returns the per-repo page, and a
+    // repeated workspace query returns the identical string.
+    let per_repo_after = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            serde_json::json!({"repo": key_a, "function": "call_helper"}),
+        )
+        .await
+        .expect("per-repo answer after the workspace query");
+    assert_eq!(per_repo_after, direct);
+    let workspace_again = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            cross_repo_args(&key_a, "call_helper"),
+        )
+        .await
+        .expect("repeated workspace query");
+    assert_eq!(workspace_again, workspace);
+}
+
+/// Setup: repo A's call_helper calls its own `local` and repo B's `helper`,
+/// which calls B's own `blocal`. Action: dispatch get_callees cross_repo with
+/// and without transitive. Checked result: without transitive the walk stops
+/// at depth 1 and never reaches blocal; with transitive it reaches blocal at
+/// depth 2 over an [intra] edge.
+#[tokio::test]
+async fn cross_repo_walk_keeps_the_transitive_depth_semantics() {
+    let repo_a = tempfile::TempDir::new().unwrap();
+    let repo_b = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_a.path(),
+        "a.c",
+        "static int local(void) { return 1; }\nint call_helper(void) { return local() + helper(); }\n",
+    );
+    write_file(
+        repo_b.path(),
+        "b.c",
+        "static int blocal(void) { return 2; }\nint helper(void) { return blocal() + 42; }\n",
+    );
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let key_a = repo_key(repo_a.path());
+    let registry = ToolRegistry::new();
+
+    let shallow = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            serde_json::json!({"repo": key_a, "function": "call_helper", "cross_repo": true}),
+        )
+        .await
+        .expect("shallow workspace callees");
+    assert!(shallow.contains("(depth: 1)"), "{shallow}");
+    assert!(
+        !shallow.contains("blocal"),
+        "depth 1 must not reach blocal: {shallow}"
+    );
+
+    let deep = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            cross_repo_args(&key_a, "call_helper"),
+        )
+        .await
+        .expect("transitive workspace callees");
+    assert!(deep.contains("blocal"), "{deep}");
+    assert!(deep.contains("(depth: 2)"), "{deep}");
+    assert!(deep.contains("[intra]"), "{deep}");
+}
+
+/// Setup: userspace repo U traps into `foo` via syscall(__NR_foo, 1);
+/// kernel-role repo K defines SYSCALL_DEFINE1(foo, ...) whose body calls
+/// khelper. Action: dispatch get_callees cross_repo from U's trap function
+/// and get_callers cross_repo on K's foo entry. Checked result: the callees
+/// answer tags the hop into K [syscall gateway] and the walk inside K
+/// [kernel intra]; the callers answer lists U's trap function over the
+/// gateway reversal.
+#[tokio::test]
+async fn cross_repo_output_tags_the_syscall_gateway_and_kernel_intra() {
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#define __NR_foo 421\nlong syscall(long number, ...);\n\nlong trap_foo(void)\n{\n\treturn syscall(__NR_foo, 1);\n}\n",
+    );
+    write_file(
+        repo_k.path(),
+        "k.c",
+        "static int khelper(int x) { return x + 1; }\n\nSYSCALL_DEFINE1(foo, int, x)\n{\n\treturn khelper(x);\n}\n",
+    );
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+    let registry = ToolRegistry::new();
+
+    let callees = registry
+        .dispatch("get_callees", &engine, cross_repo_args(&key_u, "trap_foo"))
+        .await
+        .expect("workspace callees of the trap function");
+    assert!(callees.contains("[syscall gateway]"), "{callees}");
+    assert!(callees.contains("[kernel intra]"), "{callees}");
+    assert!(callees.contains(&key_k), "{callees}");
+    assert!(callees.contains("khelper"), "{callees}");
+
+    let callers = registry
+        .dispatch("get_callers", &engine, cross_repo_args(&key_k, "foo"))
+        .await
+        .expect("workspace callers of the kernel entry");
+    assert!(callers.contains(&key_u), "{callers}");
+    assert!(callers.contains("trap_foo"), "{callers}");
+    assert!(callers.contains("[syscall gateway]"), "{callers}");
+}
+
+/// Setup: repo A's call_helper calls its own `local` and repo B's `helper`.
+/// Action: dispatch find_call_path cross_repo to B's helper with to_repo, and
+/// to A's own local without to_repo. Checked result: the schema accepts
+/// to_repo, the first answer names both repos and tags the hop [cross-repo,
+/// Unique] with the start hop marked, and the second defaults to_repo to repo
+/// and tags the hop [intra].
+#[tokio::test]
+async fn find_call_path_cross_repo_names_repos_and_tags_per_hop() {
+    let repo_a = tempfile::TempDir::new().unwrap();
+    let repo_b = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_a.path(),
+        "a.c",
+        "static int local(void) { return 1; }\nint call_helper(void) { return local() + helper(); }\n",
+    );
+    write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let key_a = repo_key(repo_a.path());
+    let key_b = repo_key(repo_b.path());
+    let registry = ToolRegistry::new();
+
+    let cross = registry
+        .dispatch(
+            "find_call_path",
+            &engine,
+            serde_json::json!({
+                "repo": key_a,
+                "from": "call_helper",
+                "to": "helper",
+                "cross_repo": true,
+                "to_repo": key_b,
+            }),
+        )
+        .await
+        .expect("cross_repo and to_repo are accepted");
+    assert!(cross.contains("Found path with 1 steps"), "{cross}");
+    assert!(cross.contains(&key_a), "{cross}");
+    assert!(cross.contains(&key_b), "{cross}");
+    assert!(cross.contains("(start)"), "{cross}");
+    assert!(cross.contains("[cross-repo, Unique]"), "{cross}");
+
+    let intra = registry
+        .dispatch(
+            "find_call_path",
+            &engine,
+            serde_json::json!({
+                "repo": key_a,
+                "from": "call_helper",
+                "to": "local",
+                "cross_repo": true,
+            }),
+        )
+        .await
+        .expect("to_repo defaults to repo");
+    assert!(intra.contains("Found path with 1 steps"), "{intra}");
+    assert!(intra.contains("(start)"), "{intra}");
+    assert!(intra.contains("[intra]"), "{intra}");
+    assert!(!intra.contains(&key_b), "{intra}");
+}
+
+/// Setup: repo A's call_helper calls repo B's `helper` and `testonly`, which
+/// lives in A's tests/t.c. Action: dispatch get_callees cross_repo with
+/// exclude_tests, without it, and with limit=1. Checked result: exclude_tests
+/// drops the tests/t.c row but keeps the cross-repo row, and limit=1 caps the
+/// list with a footer naming the total whose follow-up call keeps
+/// cross_repo=true.
+#[tokio::test]
+async fn cross_repo_output_applies_exclude_tests_and_the_list_cap() {
+    let repo_a = tempfile::TempDir::new().unwrap();
+    let repo_b = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_a.path(),
+        "a.c",
+        "int call_helper(void) { return helper() + testonly(); }\n",
+    );
+    write_file(
+        repo_a.path(),
+        "tests/t.c",
+        "int testonly(void) { return 5; }\n",
+    );
+    write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let key_a = repo_key(repo_a.path());
+    let registry = ToolRegistry::new();
+
+    let mut filtered_args = cross_repo_args(&key_a, "call_helper");
+    filtered_args["exclude_tests"] = serde_json::json!(true);
+    let filtered = registry
+        .dispatch("get_callees", &engine, filtered_args)
+        .await
+        .expect("exclude_tests is accepted");
+    assert!(!filtered.contains("testonly"), "{filtered}");
+    assert!(filtered.contains("[cross-repo, Unique]"), "{filtered}");
+
+    let unfiltered = registry
+        .dispatch(
+            "get_callees",
+            &engine,
+            cross_repo_args(&key_a, "call_helper"),
+        )
+        .await
+        .expect("workspace callees without exclude_tests");
+    assert!(unfiltered.contains("testonly"), "{unfiltered}");
+
+    let mut capped_args = cross_repo_args(&key_a, "call_helper");
+    capped_args["limit"] = serde_json::json!(1);
+    let capped = registry
+        .dispatch("get_callees", &engine, capped_args)
+        .await
+        .expect("limit is accepted");
+    assert!(capped.contains("Showing 1 of 2"), "{capped}");
+    assert!(
+        capped.contains("cross_repo=true"),
+        "the cap footer must page the same workspace query: {capped}"
     );
 }
