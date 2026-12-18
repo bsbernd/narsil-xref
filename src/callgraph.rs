@@ -66,6 +66,57 @@ pub enum CallType {
     Unknown,
 }
 
+/// A resolved definition of a function somewhere in the workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolLocation {
+    /// Repo key into CodeIntelEngine.call_graphs (and .repos).
+    pub repo: String,
+    /// qualified_key within that repo's CallGraph (`file::bare_name`).
+    pub key: String,
+    /// File holding the definition (denormalised to avoid a re-lookup on output).
+    pub file_path: String,
+    /// Definition line.
+    pub line: usize,
+}
+
+/// One call edge whose caller and callee live in different userspace repos:
+/// exactly the edges `resolve_callee` drops today at `0 => bare_name`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossRepoEdge {
+    /// Caller, in `from.repo`.
+    pub from: SymbolLocation,
+    /// Callee, in `to.repo` (`to.repo != from.repo`).
+    pub to: SymbolLocation,
+    /// Call-site file in the caller's repo.
+    pub call_file: String,
+    /// Call-site line in the caller's repo.
+    pub call_line: usize,
+    /// Direct call or through a reference/closure.
+    pub call_type: CallType,
+    /// Backends that confirmed the call site.
+    pub confirmed_by: SourceSet,
+    /// Confirmer line disagreements, carried from CallEdge.
+    pub line_conflicts: Vec<SourceLine>,
+    /// How the name was bound.
+    pub resolved_by: ResolutionKind,
+}
+
+/// How a bare external name was bound to a definition in another repo.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub enum ResolutionKind {
+    Unique,        // exactly one candidate def after filtering. High confidence.
+    ManifestOrder, // multiple defs; picked by manifest dependency order. Medium.
+}
+
+/// A bare external name bound to a definition: the location plus how it was bound.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedTarget {
+    /// The definition the name was bound to.
+    pub loc: SymbolLocation,
+    /// How the name was bound.
+    pub kind: ResolutionKind,
+}
+
 /// Function complexity metrics
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FunctionMetrics {
@@ -1623,6 +1674,50 @@ impl CallGraph {
     /// Get functions called by a function (with fuzzy matching)
     pub fn get_callees(&self, function: &str) -> Vec<CallEdge> {
         self.edges_of(function, |node| &node.calls)
+    }
+
+    /// (bare_name, SymbolLocation) for every function defined in this graph.
+    /// Unresolved external calls exist only as bare-name edge targets, never as
+    /// nodes, so iterating nodes yields definitions only. `repo` fills
+    /// SymbolLocation.repo, which a per-repo CallGraph does not store.
+    pub fn iter_definitions(&self, repo: &str) -> Vec<(String, SymbolLocation)> {
+        self.nodes
+            .iter()
+            .map(|entry| {
+                let node = entry.value();
+                (
+                    node.name.clone(),
+                    SymbolLocation {
+                        repo: repo.to_string(),
+                        key: entry.key().clone(),
+                        file_path: node.file_path.clone(),
+                        line: node.line,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// True if `key` names a node defined in THIS graph (edge is intra-repo).
+    pub fn contains_node(&self, key: &str) -> bool {
+        self.nodes.contains_key(key)
+    }
+
+    /// SymbolLocation for a node key in this graph; `repo` fills
+    /// SymbolLocation.repo, which a per-repo CallGraph does not store.
+    /// Callers guard with `contains_node` first, so a missing key is a caller
+    /// bug and panics here.
+    pub fn location_of(&self, repo: &str, key: &str) -> SymbolLocation {
+        let node = self
+            .nodes
+            .get(key)
+            .expect("location_of: key does not name a node in this graph");
+        SymbolLocation {
+            repo: repo.to_string(),
+            key: key.to_string(),
+            file_path: node.file_path.clone(),
+            line: node.line,
+        }
     }
 
     /// Get transitive callers (all functions that eventually call this) - with fuzzy matching
