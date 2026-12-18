@@ -117,6 +117,55 @@ pub struct ResolvedTarget {
     pub kind: ResolutionKind,
 }
 
+/// Definitions and call edges that cross repo boundaries in one workspace.
+#[derive(Default)]
+pub struct WorkspaceCallGraph {
+    defs: DashMap<String, Vec<SymbolLocation>>,
+    outbound: DashMap<String, Vec<CrossRepoEdge>>,
+    inbound: DashMap<String, Vec<CrossRepoEdge>>,
+}
+
+impl WorkspaceCallGraph {
+    /// The unique definition outside `from_repo` for a bare name, else None.
+    pub fn resolve_external(&self, from_repo: &str, bare: &str) -> Option<ResolvedTarget> {
+        let definitions = self.defs.get(bare)?;
+        let candidates: Vec<&SymbolLocation> = definitions
+            .iter()
+            .filter(|definition| definition.repo != from_repo)
+            .collect();
+        match candidates.len() {
+            0 => None,
+            1 => Some(ResolvedTarget {
+                loc: candidates[0].clone(),
+                kind: ResolutionKind::Unique,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Record one linked cross-repo edge in both directions.
+    pub fn record_cross_repo(&self, from: &SymbolLocation, to: &ResolvedTarget, edge: &CallEdge) {
+        let cross_repo_edge = CrossRepoEdge {
+            from: from.clone(),
+            to: to.loc.clone(),
+            call_file: edge.file_path.clone(),
+            call_line: edge.line,
+            call_type: edge.call_type.clone(),
+            confirmed_by: edge.confirmed_by,
+            line_conflicts: edge.line_conflicts.clone(),
+            resolved_by: to.kind,
+        };
+        self.outbound
+            .entry(endpoint_id(&from.repo, &from.key))
+            .or_default()
+            .push(cross_repo_edge.clone());
+        self.inbound
+            .entry(endpoint_id(&to.loc.repo, &to.loc.key))
+            .or_default()
+            .push(cross_repo_edge);
+    }
+}
+
 /// Function complexity metrics
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FunctionMetrics {
@@ -2140,6 +2189,19 @@ pub(crate) fn file_of_key(key: &str) -> &str {
     key.rsplit_once("::").map(|(file, _)| file).unwrap_or(key)
 }
 
+/// A repo and node key joined by a NUL byte for workspace edge indices.
+pub fn endpoint_id(repo: &str, key: &str) -> String {
+    format!("{repo}\0{key}")
+}
+
+/// The bare function name in a qualified key; a bare name passes through.
+pub fn bare_name_of(target: &str) -> &str {
+    target
+        .rsplit_once("::")
+        .map(|(_, name)| name)
+        .unwrap_or(target)
+}
+
 /// The method part of a receiver-qualified query (`TestRunner.run_one` ->
 /// `run_one`). `None` for a plain name, and for anything path-qualified, which
 /// the `::` and `/` rules already resolve.
@@ -4123,5 +4185,86 @@ void run_case(void) { probe(); }
 
         // Unknown name -> empty vector, not panic / not None.
         assert!(graph.lookup_by_name("does_not_exist").is_empty());
+    }
+
+    fn workspace_definition(
+        repo: &str,
+        file_path: &str,
+        name: &str,
+        line: usize,
+    ) -> SymbolLocation {
+        SymbolLocation {
+            repo: repo.to_string(),
+            key: CallGraph::qualified_key(file_path, name),
+            file_path: file_path.to_string(),
+            line,
+        }
+    }
+
+    // The workspace has one helper definition, in repo-b.
+    // Resolving helper from repo-a returns that location with Unique.
+    #[test]
+    fn resolve_external_links_a_unique_definition() {
+        let ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "helper").unwrap();
+
+        assert_eq!(resolved.kind, ResolutionKind::Unique);
+        assert_eq!(resolved.loc.repo, "repo-b");
+        assert_eq!(resolved.loc.key, "lib/helper.c::helper");
+        assert_eq!(resolved.loc.file_path, "lib/helper.c");
+        assert_eq!(resolved.loc.line, 7);
+    }
+
+    // The workspace has helper definitions in repo-b and repo-c.
+    // Resolving helper from repo-a returns None.
+    #[test]
+    fn resolve_external_rejects_multiple_definitions() {
+        let ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![
+                workspace_definition("repo-b", "lib/helper.c", "helper", 7),
+                workspace_definition("repo-c", "src/helper.c", "helper", 9),
+            ],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "helper");
+
+        assert!(resolved.is_none());
+    }
+
+    // The workspace has one definition, named helper.
+    // Resolving missing from repo-a returns None.
+    #[test]
+    fn resolve_external_rejects_an_unknown_name() {
+        let ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "missing");
+
+        assert!(resolved.is_none());
+    }
+
+    // The workspace has one helper definition, in repo-a.
+    // Resolving helper from repo-a returns None.
+    #[test]
+    fn resolve_external_rejects_a_same_repo_definition() {
+        let ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-a", "src/helper.c", "helper", 5)],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "helper");
+
+        assert!(resolved.is_none());
     }
 }
