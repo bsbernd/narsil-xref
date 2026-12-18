@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use dashmap::DashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use crate::cache::query_cache::{QueryCache, QueryCacheKey, QueryCacheStats, Sear
 use crate::cache::{AnalysisCache, AnalysisCacheKey, CacheStats};
 use crate::callgraph::{
     bare_name_of, classify_edge, endpoint_id, BoundaryVerdict, CallEdge, CallGraph, CallType,
-    RepoRole, SymbolLocation, SyscallBoundary, SyscallEdge, WorkspaceCallGraph,
+    DropCounts, RepoRole, SymbolLocation, SyscallBoundary, SyscallEdge, WorkspaceCallGraph,
 };
 use crate::cfg;
 use crate::dfg;
@@ -561,6 +561,16 @@ fn effective_role(repo_role: RepoRole, loc: &SymbolLocation) -> RepoRole {
     } else {
         repo_role
     }
+}
+
+/// The direction a workspace walk steps from the current node: toward its
+/// callees or toward its callers. Both steps classify the boundary verdict on
+/// the call direction, so the callers step argues the verdict with the
+/// successor as the caller.
+#[derive(Clone, Copy)]
+enum WalkStep {
+    Callees,
+    Callers,
 }
 
 /// The main code intelligence engine
@@ -1683,6 +1693,253 @@ impl CodeIntelEngine {
             }
         }
         (edges, not_literal)
+    }
+
+    /// Every definition of `function` in `repo`'s graph, as locations. A bare
+    /// name seeds a walk from all its definitions, the same answer the
+    /// per-repo queries give; no match, or no graph for the repo, is an error
+    /// naming both.
+    fn resolve_start(&self, repo: &str, function: &str) -> Result<Vec<SymbolLocation>> {
+        let graph = self.call_graphs.get(repo).ok_or_else(|| {
+            anyhow!(
+                "Call graph not found for '{}'. Is --call-graph enabled?",
+                repo
+            )
+        })?;
+        let keys = graph.keys_for_query(function);
+        if keys.is_empty() {
+            return Err(anyhow!(
+                "function '{}' has no definition in repo '{}'",
+                function,
+                repo
+            ));
+        }
+        Ok(keys
+            .iter()
+            .map(|key| graph.location_of(repo, key))
+            .collect())
+    }
+
+    /// Successors of `loc` for one walk step, with the boundary policy applied
+    /// and every refused edge counted into `walk_stats`. Callees reads the
+    /// per-repo calls, the outbound cross-repo edges and the syscall sites;
+    /// callers reads the called_by mirror, the inbound edges and the reverse
+    /// syscall index, whose gateway reversal enqueues the trap site's caller.
+    fn workspace_successors(
+        &self,
+        ws: &WorkspaceCallGraph,
+        boundary: &SyscallBoundary,
+        loc: &SymbolLocation,
+        step: WalkStep,
+        walk_stats: &mut DropCounts,
+    ) -> Vec<SymbolLocation> {
+        let loc_role = effective_role(ws.role_of(&loc.repo), loc);
+        let endpoint = endpoint_id(&loc.repo, &loc.key);
+        let mut successors = Vec::new();
+        if let Some(graph) = self.call_graphs.get(&loc.repo) {
+            let edges = match step {
+                WalkStep::Callees => graph.get_callees(&loc.key),
+                WalkStep::Callers => graph.get_callers(&loc.key),
+            };
+            for edge in edges {
+                // An unresolved external call is a bare-name target, not a node.
+                if !graph.contains_node(&edge.target) {
+                    continue;
+                }
+                let candidate = graph.location_of(&loc.repo, &edge.target);
+                match step {
+                    WalkStep::Callees => {
+                        if loc_role == RepoRole::Kernel && in_kernel_userspace_dir(&candidate) {
+                            walk_stats.kernel_to_user += 1;
+                            continue;
+                        }
+                        successors.push(candidate);
+                    }
+                    WalkStep::Callers => {
+                        // The call runs candidate -> loc, so the verdict argues
+                        // the candidate as the caller, not the traversal order.
+                        let caller_role = effective_role(ws.role_of(&candidate.repo), &candidate);
+                        match classify_edge(caller_role, loc_role) {
+                            BoundaryVerdict::Allow => successors.push(candidate),
+                            BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
+                            BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
+                        }
+                    }
+                }
+            }
+        }
+        match step {
+            WalkStep::Callees => {
+                if let Some(edges) = ws.outbound.get(&endpoint) {
+                    for edge in edges.value() {
+                        match classify_edge(loc_role, ws.role_of(&edge.to.repo)) {
+                            BoundaryVerdict::Allow => successors.push(edge.to.clone()),
+                            BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
+                            BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
+                        }
+                    }
+                }
+                if let Some(sites) = boundary.sites.get(&endpoint) {
+                    for site in sites.value() {
+                        if let Some(to) = &site.to {
+                            successors.push(to.clone());
+                        }
+                    }
+                }
+            }
+            WalkStep::Callers => {
+                if let Some(edges) = ws.inbound.get(&endpoint) {
+                    for edge in edges.value() {
+                        let caller_role = effective_role(ws.role_of(&edge.from.repo), &edge.from);
+                        match classify_edge(caller_role, loc_role) {
+                            BoundaryVerdict::Allow => successors.push(edge.from.clone()),
+                            BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
+                            BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
+                        }
+                    }
+                }
+                // The gateway reversal: the userspace sites trapping into this
+                // kernel entry. Their call runs userspace->kernel and is
+                // permitted because these edges are SyscallEdges.
+                if let Some(sites) = boundary.callers.get(&endpoint) {
+                    for site in sites.value() {
+                        successors.push(site.from.clone());
+                    }
+                }
+            }
+        }
+        successors
+    }
+
+    /// Breadth-first walk from every definition of `function` in `repo`,
+    /// stepping in `step`'s direction. The start nodes are excluded from the
+    /// result and the walk stops expanding at `max_depth`; the drop counts are
+    /// per query, kept separate from the build-time counts.
+    fn walk_workspace(
+        &self,
+        repo: &str,
+        function: &str,
+        max_depth: usize,
+        step: WalkStep,
+    ) -> Result<(Vec<(SymbolLocation, usize)>, DropCounts)> {
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let starts = self.resolve_start(repo, function)?;
+        let mut out = Vec::new();
+        let mut walk_stats = DropCounts::default();
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        for start in starts {
+            if seen.insert(endpoint_id(&start.repo, &start.key)) {
+                queue.push_back((start, 0usize));
+            }
+        }
+        while let Some((loc, depth)) = queue.pop_front() {
+            if depth > 0 {
+                out.push((loc.clone(), depth));
+            }
+            if depth >= max_depth {
+                continue;
+            }
+            for next in self.workspace_successors(&ws, &boundary, &loc, step, &mut walk_stats) {
+                if seen.insert(endpoint_id(&next.repo, &next.key)) {
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+        Ok((out, walk_stats))
+    }
+
+    /// Transitive callees of `function` across the workspace: per-repo edges,
+    /// cross-repo links and the syscall gateway.
+    pub async fn get_callees_workspace(
+        &self,
+        repo: &str,
+        function: &str,
+        max_depth: usize,
+    ) -> Result<(Vec<(SymbolLocation, usize)>, DropCounts)> {
+        let repo = self.resolve_repo(repo)?;
+        self.walk_workspace(&repo, function, max_depth, WalkStep::Callees)
+    }
+
+    /// Mirror of get_callees_workspace over callers: per-repo called_by edges,
+    /// inbound cross-repo edges and the reverse syscall index. The verdict
+    /// classifies the call direction, so a kernel entry lists its userspace
+    /// trap callers while a kernel caller of a tools/ node is refused.
+    pub async fn get_callers_workspace(
+        &self,
+        repo: &str,
+        function: &str,
+        max_depth: usize,
+    ) -> Result<(Vec<(SymbolLocation, usize)>, DropCounts)> {
+        let repo = self.resolve_repo(repo)?;
+        self.walk_workspace(&repo, function, max_depth, WalkStep::Callers)
+    }
+
+    /// Shortest workspace call path from `from` in `from_repo` to `to` in
+    /// `to_repo`, walked like get_callees_workspace with predecessor tracking.
+    /// None when no target definition is reachable; a found path lists every
+    /// node from the start to the target.
+    pub async fn find_call_path_workspace(
+        &self,
+        from_repo: &str,
+        from: &str,
+        to_repo: &str,
+        to: &str,
+    ) -> Result<(Option<Vec<SymbolLocation>>, DropCounts)> {
+        let from_repo = self.resolve_repo(from_repo)?;
+        let to_repo = self.resolve_repo(to_repo)?;
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let starts = self.resolve_start(&from_repo, from)?;
+        let targets: HashSet<String> = match self.call_graphs.get(&to_repo) {
+            Some(graph) => graph
+                .keys_for_query(to)
+                .iter()
+                .map(|key| endpoint_id(&to_repo, key))
+                .collect(),
+            None => HashSet::new(),
+        };
+        let mut walk_stats = DropCounts::default();
+        if targets.is_empty() {
+            return Ok((None, walk_stats));
+        }
+        let mut seen = HashSet::new();
+        let mut parent: HashMap<String, (String, SymbolLocation)> = HashMap::new();
+        let mut queue = VecDeque::new();
+        for start in starts {
+            if seen.insert(endpoint_id(&start.repo, &start.key)) {
+                queue.push_back(start);
+            }
+        }
+        let mut reached = None;
+        while let Some(loc) = queue.pop_front() {
+            let id = endpoint_id(&loc.repo, &loc.key);
+            if targets.contains(&id) {
+                reached = Some((id, loc));
+                break;
+            }
+            for next in
+                self.workspace_successors(&ws, &boundary, &loc, WalkStep::Callees, &mut walk_stats)
+            {
+                let next_id = endpoint_id(&next.repo, &next.key);
+                if seen.insert(next_id.clone()) {
+                    parent.insert(next_id, (id.clone(), loc.clone()));
+                    queue.push_back(next);
+                }
+            }
+        }
+        let path = reached.map(|(target_id, target_loc)| {
+            let mut path = vec![target_loc];
+            let mut current = target_id;
+            while let Some((parent_id, parent_loc)) = parent.get(&current) {
+                path.push(parent_loc.clone());
+                current = parent_id.clone();
+            }
+            path.reverse();
+            path
+        });
+        Ok((path, walk_stats))
     }
 
     /// Check if background initialization has completed
