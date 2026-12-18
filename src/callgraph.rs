@@ -171,6 +171,22 @@ pub struct SyscallBoundary {
     pub callers: DashMap<String, Vec<SyscallEdge>>,
 }
 
+/// A trap-wrapper call site as the call walk collected it, before the
+/// boundary join. Both name fields are None when the trap number was not a
+/// __NR_*/SYS_* identifier (a variable, macro or cast); that site counts
+/// toward DropCounts.trap_number_not_literal, not a SyscallEdge.
+#[derive(Debug, Clone)]
+pub(crate) struct RawSyscallSite {
+    /// Qualified key of the enclosing function.
+    pub caller_key: String,
+    /// Syscall name stripped from the constant; None when not a literal.
+    pub syscall: Option<String>,
+    /// The __NR_*/SYS_* identifier as written; None when not a literal.
+    pub number_symbol: Option<String>,
+    /// Call-site line, 1-based.
+    pub call_line: usize,
+}
+
 /// Definitions and call edges that cross repo boundaries in one workspace.
 #[derive(Default)]
 pub struct WorkspaceCallGraph {
@@ -183,6 +199,22 @@ pub struct WorkspaceCallGraph {
     pub inbound: DashMap<String, Vec<CrossRepoEdge>>,
     /// Repo key -> role; role_of defaults an absent repo to Userspace.
     pub roles: HashMap<String, RepoRole>,
+    /// Edges the build suppressed rather than linked, so a drop is counted.
+    pub dropped: DropCounts,
+}
+
+/// Edge counts the workspace build suppressed instead of linking, so a
+/// dropped edge shows in the counts rather than passing silently.
+#[derive(Debug, Clone, Default)]
+pub struct DropCounts {
+    /// Forbidden kernel->userspace edges, dropped.
+    pub kernel_to_user: usize,
+    /// Userspace->kernel attempts by bare name; only the syscall gateway crosses.
+    pub syscall_only: usize,
+    /// Userspace names with definitions that resolve_external refused to bind.
+    pub ambiguous: usize,
+    /// Trap-wrapper calls whose number is not a __NR_*/SYS_* literal.
+    pub trap_number_not_literal: usize,
 }
 
 impl WorkspaceCallGraph {
@@ -269,6 +301,10 @@ pub struct CallGraph {
     name_index: DashMap<String, Vec<String>>,
     /// File -> unparsed regions that look like function bodies (see `DegradedRegion`)
     degraded: DashMap<String, Vec<DegradedRegion>>,
+    /// Call file -> raw trap-wrapper call sites the call walk collected;
+    /// read by the engine's syscall-site detection, dropped per file in
+    /// remove_file_edges like the degraded regions.
+    syscall_sites: DashMap<String, Vec<RawSyscallSite>>,
 }
 
 impl Default for CallGraph {
@@ -303,6 +339,27 @@ fn string_vec_map_heap_bytes(map: &DashMap<String, Vec<String>>) -> usize {
         .sum()
 }
 
+/// Heap behind a `DashMap<String, Vec<RawSyscallSite>>`: key buffers plus each
+/// Vec's inline site slots and their String buffers. The map's slot table is
+/// sized by the caller, as in `string_vec_map_heap_bytes`.
+fn raw_site_vec_map_heap_bytes(map: &DashMap<String, Vec<RawSyscallSite>>) -> usize {
+    map.iter()
+        .map(|entry| {
+            entry.key().capacity()
+                + entry.value().capacity() * std::mem::size_of::<RawSyscallSite>()
+                + entry
+                    .value()
+                    .iter()
+                    .map(|site| {
+                        site.caller_key.capacity()
+                            + site.syscall.as_ref().map_or(0, String::capacity)
+                            + site.number_symbol.as_ref().map_or(0, String::capacity)
+                    })
+                    .sum::<usize>()
+        })
+        .sum()
+}
+
 /// An identifier, a parenthesised parameter list, and an opening brace — the
 /// shape of a function signature immediately followed by its body. Cheap
 /// stand-in for re-parsing an `ERROR` node's text.
@@ -311,6 +368,13 @@ fn function_like_error_regex() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"[A-Za-z_][A-Za-z0-9_]*\s*\([^;{}]*\)\s*\{").expect("static regex is valid")
     })
+}
+
+/// A trap number written as a __NR_*/SYS_* identifier; capture group 2 is
+/// the syscall name.
+fn trap_number_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(__NR_|SYS_)(.+)$").expect("static regex is valid"))
 }
 
 /// Classify an `ERROR` node as a lost function body, or `None` if it doesn't
@@ -339,10 +403,11 @@ impl CallGraph {
             file_functions: DashMap::new(),
             name_index: DashMap::new(),
             degraded: DashMap::new(),
+            syscall_sites: DashMap::new(),
         }
     }
 
-    /// Estimated heap held by this call graph: the three DashMaps' slot tables,
+    /// Estimated heap held by this call graph: the DashMaps' slot tables,
     /// their String keys, and the CallNodes with their CallEdge vectors. DashMap
     /// does not expose slot capacity, so per-map table overhead is approximated
     /// from len().
@@ -385,7 +450,11 @@ impl CallGraph {
                 })
                 .sum::<usize>();
 
-        nodes + file_functions + name_index + degraded
+        let syscall_sites =
+            hashmap_table_bytes::<String, Vec<RawSyscallSite>>(self.syscall_sites.len())
+                + raw_site_vec_map_heap_bytes(&self.syscall_sites);
+
+        nodes + file_functions + name_index + degraded + syscall_sites
     }
 
     /// Build call graph from parsed files
@@ -517,6 +586,7 @@ impl CallGraph {
         mut incoming: Option<&mut Vec<(String, CallEdge)>>,
     ) {
         self.degraded.remove(file_path);
+        self.syscall_sites.remove(file_path);
 
         let function_names = self
             .file_functions
@@ -977,6 +1047,70 @@ impl CallGraph {
         Ok(())
     }
 
+    /// True for a trap-wrapper callee name: `syscall` or `__syscall` exactly,
+    /// or `syscall`, `__syscall`, `__do_syscall` followed by a single digit
+    /// 0-6 (`syscall0..6`, `__syscall0..6`, `__do_syscall0..6`).
+    fn is_trap_wrapper(name: &str) -> bool {
+        if matches!(name, "syscall" | "__syscall") {
+            return true;
+        }
+        ["syscall", "__syscall", "__do_syscall"]
+            .iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix).is_some_and(|rest| {
+                    rest.len() == 1 && matches!(rest.as_bytes()[0], b'0'..=b'6')
+                })
+            })
+    }
+
+    /// Record a trap-wrapper call site under the call-file key. `edge.target`
+    /// is the bare callee identifier, before resolution. A first argument
+    /// that is a __NR_*/SYS_* identifier records the syscall name and the
+    /// number symbol as written; any other first argument (a variable, macro
+    /// or cast) records the site with no name, which the engine counts as
+    /// trap_number_not_literal. Inline-asm traps are not call expressions and
+    /// are never recorded here.
+    fn collect_syscall_site(
+        &self,
+        node: Node,
+        source: &[u8],
+        path: &str,
+        caller_key: &str,
+        edge: &CallEdge,
+    ) {
+        if node.kind() != "call_expression" || !Self::is_trap_wrapper(&edge.target) {
+            return;
+        }
+        let mut syscall = None;
+        let mut number_symbol = None;
+        if let Some(argument) = node
+            .child_by_field_name("arguments")
+            .and_then(|arguments| {
+                let mut cursor = arguments.walk();
+                let first = arguments.named_children(&mut cursor).next();
+                first
+            })
+            .filter(|argument| argument.kind() == "identifier")
+        {
+            let text = argument
+                .utf8_text(source)
+                .expect("identifier text of a &str source is valid UTF-8");
+            if let Some(captures) = trap_number_regex().captures(text) {
+                syscall = Some(captures[2].to_string());
+                number_symbol = Some(text.to_string());
+            }
+        }
+        self.syscall_sites
+            .entry(path.to_string())
+            .or_default()
+            .push(RawSyscallSite {
+                caller_key: caller_key.to_string(),
+                syscall,
+                number_symbol,
+                call_line: edge.line,
+            });
+    }
+
     fn walk_for_calls(
         &self,
         cursor: &mut tree_sitter::TreeCursor,
@@ -1060,6 +1194,13 @@ impl CallGraph {
                             let mut resolved_edge = edge.clone();
                             resolved_edge.target = callee_key.clone();
                             caller_node.calls.push(resolved_edge);
+                            self.collect_syscall_site(
+                                node,
+                                source,
+                                path,
+                                caller_key.as_str(),
+                                &edge,
+                            );
                         }
 
                         // Add to callee's incoming calls
@@ -1832,6 +1973,17 @@ impl CallGraph {
             file_path: node.file_path.clone(),
             line: node.line,
         }
+    }
+
+    /// The raw trap-wrapper call sites, keyed by call file, cloned out of the
+    /// map so the caller holds no syscall_sites shard lock while resolving
+    /// caller keys in `nodes`: the call walk locks nodes before syscall_sites,
+    /// and a reader locking syscall_sites before nodes can deadlock with it.
+    pub(crate) fn raw_syscall_sites(&self) -> Vec<(String, Vec<RawSyscallSite>)> {
+        self.syscall_sites
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect()
     }
 
     /// Get transitive callers (all functions that eventually call this) - with fuzzy matching
@@ -4421,5 +4573,45 @@ void run_case(void) { probe(); }
         assert!(!compat_callees
             .iter()
             .any(|edge| edge.target.ends_with("native_probe")));
+    }
+
+    #[test]
+    fn call_walk_collects_raw_sites_for_trap_wrapper_calls() {
+        // Setup: one C file where f traps with a __NR_ literal, g traps with
+        // a variable number, and h makes an ordinary call.
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        let content = "long syscall(long number, ...);\n\
+                       void f(void) {\n    syscall(__NR_foo, 1);\n}\n\
+                       void g(void) {\n    long nr = 5;\n    syscall(nr, 1);\n}\n\
+                       void h(void) {\n    helper();\n}\n";
+        let tree = parser
+            .parse_to_tree(std::path::Path::new("t.c"), content)
+            .unwrap();
+        // Action: build the call graph; the call walk collects the sites.
+        graph
+            .build_from_files(&[("t.c".to_string(), content.to_string(), tree)])
+            .unwrap();
+        // Checked result: one literal site for f at line 3, one nameless site
+        // for g at line 7, and no site for h's ordinary call.
+        let sites = graph
+            .syscall_sites
+            .get("t.c")
+            .map(|entry| entry.value().clone())
+            .unwrap_or_default();
+        assert_eq!(sites.len(), 2);
+        let literal: Vec<&RawSyscallSite> =
+            sites.iter().filter(|site| site.syscall.is_some()).collect();
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].caller_key, "t.c::f");
+        assert_eq!(literal[0].syscall.as_deref(), Some("foo"));
+        assert_eq!(literal[0].number_symbol.as_deref(), Some("__NR_foo"));
+        assert_eq!(literal[0].call_line, 3);
+        let nameless: Vec<&RawSyscallSite> =
+            sites.iter().filter(|site| site.syscall.is_none()).collect();
+        assert_eq!(nameless.len(), 1);
+        assert_eq!(nameless[0].caller_key, "t.c::g");
+        assert_eq!(nameless[0].number_symbol, None);
+        assert_eq!(nameless[0].call_line, 7);
     }
 }

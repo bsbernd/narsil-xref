@@ -16,8 +16,8 @@ use tracing::{debug, info, warn};
 use crate::cache::query_cache::{QueryCache, QueryCacheKey, QueryCacheStats, SearchOptions};
 use crate::cache::{AnalysisCache, AnalysisCacheKey, CacheStats};
 use crate::callgraph::{
-    bare_name_of, classify_edge, BoundaryVerdict, CallEdge, CallGraph, CallType, RepoRole,
-    SymbolLocation, WorkspaceCallGraph,
+    bare_name_of, classify_edge, endpoint_id, BoundaryVerdict, CallEdge, CallGraph, CallType,
+    RepoRole, SymbolLocation, SyscallBoundary, SyscallEdge, WorkspaceCallGraph,
 };
 use crate::cfg;
 use crate::dfg;
@@ -588,6 +588,12 @@ pub struct CodeIntelEngine {
     /// rebuilt after initial indexing and after any repo rebuild. Queries load
     /// it wait-free while a rebuild stores a fresh snapshot.
     workspace_graph: arc_swap::ArcSwap<WorkspaceCallGraph>,
+    /// The userspace<->kernel syscall boundary derived from the per-repo
+    /// graphs, stored by the same rebuild as the workspace graph.
+    syscall_boundary: arc_swap::ArcSwap<SyscallBoundary>,
+    /// Repos already warned that inline-asm syscall traps are not detectable,
+    /// so that warning fires once per repo, not once per rebuild.
+    inline_asm_trap_warned: dashmap::DashSet<String>,
     /// Cached `find_syscall_define_sites` results per repo, validated against
     /// the repo fingerprint so a workspace rebuild re-walks only a changed
     /// repo.
@@ -849,6 +855,8 @@ impl CodeIntelEngine {
             git_repos: DashMap::new(),
             call_graphs: DashMap::new(),
             workspace_graph: arc_swap::ArcSwap::new(Arc::new(WorkspaceCallGraph::default())),
+            syscall_boundary: arc_swap::ArcSwap::new(Arc::new(SyscallBoundary::default())),
+            inline_asm_trap_warned: dashmap::DashSet::new(),
             syscall_define_sites_cache: DashMap::new(),
             search_index: Arc::new(ConcurrentSearchIndex::new()),
             embedding_engine: Arc::new(EmbeddingEngine::new(options.embedding_dim)),
@@ -1460,11 +1468,14 @@ impl CodeIntelEngine {
     /// Rebuild the workspace federation from the current per-repo call_graphs.
     /// Called after initial indexing and after any single repo rebuilds. First
     /// cut: rebuild the whole federation on any repo change; a per-repo
-    /// targeted refresh comes later. This implements passes 1-2 only — the
-    /// syscall boundary and pass 3 (drop counting) land with the
-    /// syscall-boundary patch. Sync and walks files through resolve_roles/inference, so it
-    /// blocks the calling executor thread; the find_syscall_define_sites
-    /// fingerprint cache limits the walk to changed repos.
+    /// targeted refresh comes later. Implements passes 1-3 and the syscall
+    /// boundary: the definition index, the cross-repo links, the kernel entry
+    /// table and the userspace trap sites (read from the raw sites each
+    /// repo's call-graph walk collected), and the drop counts for the edges
+    /// that must not link. Sync and walks files through
+    /// resolve_roles/inference, so it blocks the calling executor thread; the
+    /// find_syscall_define_sites fingerprint cache limits that walk to
+    /// changed repos.
     fn rebuild_workspace_call_graph(&self) {
         let mut ws = WorkspaceCallGraph {
             roles: self.resolve_roles(),
@@ -1515,7 +1526,163 @@ impl CodeIntelEngine {
             }
         }
 
+        // Syscall boundary: the kernel entry table, then the userspace trap
+        // sites read from the raw sites each repo's call-graph walk collected.
+        let mut boundary = SyscallBoundary::default();
+        for kernel_repo in &kernel_repos {
+            boundary
+                .entries
+                .extend(self.index_syscall_definitions(kernel_repo));
+        }
+        for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
+            let (sites, not_literal) = self.detect_syscall_sites(repo);
+            ws.dropped.trap_number_not_literal += not_literal;
+            for mut syscall_edge in sites {
+                if effective_role(ws.role_of(repo), &syscall_edge.from) == RepoRole::Kernel {
+                    continue;
+                }
+                syscall_edge.to = boundary.entries.get(&syscall_edge.syscall).cloned();
+                boundary
+                    .sites
+                    .entry(endpoint_id(&syscall_edge.from.repo, &syscall_edge.from.key))
+                    .or_default()
+                    .push(syscall_edge.clone());
+                if let Some(to) = &syscall_edge.to {
+                    // Reverse index: kernel entry -> its userspace callers.
+                    boundary
+                        .callers
+                        .entry(endpoint_id(&to.repo, &to.key))
+                        .or_default()
+                        .push(syscall_edge);
+                }
+            }
+        }
+
+        // Pass 3: count the boundary attempts that must not link. Runs after
+        // the boundary exists, so syscall_only counts against the boundary
+        // names, never against the kernel's whole symbol table. Sources are
+        // the same nodes as pass 2 (effective_role).
+        for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
+            let Some(g) = self.call_graphs.get(repo) else {
+                continue;
+            };
+            for (_, caller_loc) in g.iter_definitions(repo) {
+                if effective_role(ws.role_of(repo), &caller_loc) == RepoRole::Kernel {
+                    continue;
+                }
+                for edge in g.get_callees(&caller_loc.key) {
+                    if g.contains_node(&edge.target) {
+                        continue;
+                    }
+                    let bare = bare_name_of(&edge.target);
+                    if ws.resolve_external(repo, bare).is_some() {
+                        continue; // linked in pass 2
+                    }
+                    if ws.defs.contains_key(bare) {
+                        ws.dropped.ambiguous += 1;
+                        continue;
+                    }
+                    if boundary.entries.contains_key(bare) {
+                        // userspace named a syscall without the gateway
+                        ws.dropped.syscall_only += 1;
+                    }
+                }
+            }
+        }
+        // Real kernel nodes only: a kernel node naming a symbol some
+        // userspace repo defines is a forbidden kernel->userspace edge.
+        for repo in &kernel_repos {
+            let Some(g) = self.call_graphs.get(repo) else {
+                continue;
+            };
+            for (_, caller_loc) in g.iter_definitions(repo) {
+                if in_kernel_userspace_dir(&caller_loc) {
+                    continue; // userspace code, counted above
+                }
+                for edge in g.get_callees(&caller_loc.key) {
+                    if g.contains_node(&edge.target) {
+                        continue;
+                    }
+                    if ws.defs.contains_key(bare_name_of(&edge.target)) {
+                        ws.dropped.kernel_to_user += 1;
+                    }
+                }
+            }
+        }
+
         self.workspace_graph.store(Arc::new(ws));
+        self.syscall_boundary.store(Arc::new(boundary));
+    }
+
+    /// Bind each SYSCALL_DEFINE site of a kernel repo to the call-graph node
+    /// ordinary indexing synthesised for it, keyed by syscall name. A site
+    /// whose node is absent is skipped and counted in a warning, never silent.
+    fn index_syscall_definitions(&self, kernel_repo: &str) -> HashMap<String, SymbolLocation> {
+        let sites = self.find_syscall_define_sites(kernel_repo);
+        let mut entries = HashMap::new();
+        let Some(g) = self.call_graphs.get(kernel_repo) else {
+            return entries;
+        };
+        let mut skipped = 0usize;
+        for site in sites {
+            let key = CallGraph::qualified_key(&site.file, &site.name);
+            if g.contains_node(&key) {
+                entries.insert(site.name, g.location_of(kernel_repo, &key));
+            } else {
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            warn!(
+                "repo {}: {} SYSCALL_DEFINE sites matched no call-graph node, left out of the syscall boundary",
+                kernel_repo, skipped
+            );
+        }
+        entries
+    }
+
+    /// The syscall sites of one repo, wrapped from the raw sites its
+    /// call-graph walk collected, plus the count of trap-wrapper calls whose
+    /// number was not a __NR_*/SYS_* literal. A repo without a built call
+    /// graph yields no sites. Inline-asm traps are not call expressions, so
+    /// they are absent from the list; that gap is warned once per repo.
+    fn detect_syscall_sites(&self, repo: &str) -> (Vec<SyscallEdge>, usize) {
+        let Some(g) = self.call_graphs.get(repo) else {
+            return (Vec::new(), 0);
+        };
+        if self.inline_asm_trap_warned.insert(repo.to_string()) {
+            warn!(
+                "repo {}: inline-asm syscall traps are not detectable from call expressions, so the syscall site list may be incomplete",
+                repo
+            );
+        }
+        let mut edges = Vec::new();
+        let mut not_literal = 0usize;
+        for (call_file, sites) in g.raw_syscall_sites() {
+            for site in sites {
+                let (syscall, number_symbol) = match (&site.syscall, &site.number_symbol) {
+                    (Some(syscall), Some(number_symbol)) => (syscall, number_symbol),
+                    _ => {
+                        not_literal += 1;
+                        continue;
+                    }
+                };
+                // The walk recorded the site only under an existing caller
+                // node; skip defensively when the graph changed since.
+                if !g.contains_node(&site.caller_key) {
+                    continue;
+                }
+                edges.push(SyscallEdge {
+                    from: g.location_of(repo, &site.caller_key),
+                    syscall: syscall.clone(),
+                    number_symbol: number_symbol.clone(),
+                    to: None,
+                    call_file: call_file.clone(),
+                    call_line: site.call_line,
+                });
+            }
+        }
+        (edges, not_literal)
     }
 
     /// Check if background initialization has completed
