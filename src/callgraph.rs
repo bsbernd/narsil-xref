@@ -104,8 +104,8 @@ pub struct CrossRepoEdge {
 /// How a bare external name was bound to a definition in another repo.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum ResolutionKind {
-    Unique,        // exactly one candidate def after filtering. High confidence.
-    ManifestOrder, // multiple defs; picked by manifest dependency order. Medium.
+    Unique,        // exactly one external def before dependency filtering. High confidence.
+    ManifestOrder, // multiple external defs; picked by manifest dependency order. Medium.
 }
 
 /// A bare external name bound to a definition: the location plus how it was bound.
@@ -197,6 +197,8 @@ pub struct WorkspaceCallGraph {
     pub outbound: DashMap<String, Vec<CrossRepoEdge>>,
     /// Callee endpoint "repo\0key" -> reverse edges.
     pub inbound: DashMap<String, Vec<CrossRepoEdge>>,
+    /// Repo key -> repos its bare names may resolve into, in declared order.
+    pub dep_order: HashMap<String, Vec<String>>,
     /// Repo key -> role; role_of defaults an absent repo to Userspace.
     pub roles: HashMap<String, RepoRole>,
     /// Edges the build suppressed rather than linked, so a drop is counted.
@@ -223,7 +225,8 @@ impl WorkspaceCallGraph {
         self.roles.get(repo).copied().unwrap_or(RepoRole::Userspace)
     }
 
-    /// The unique definition outside `from_repo` for a bare name, else None.
+    /// Without candidate restriction, callers can link repos their manifest excludes.
+    /// Without declared order, several external definitions remain unresolved.
     pub fn resolve_external(&self, from_repo: &str, bare: &str) -> Option<ResolvedTarget> {
         let definitions = self.defs.get(bare)?;
         let candidates: Vec<&SymbolLocation> = definitions
@@ -232,11 +235,30 @@ impl WorkspaceCallGraph {
             .collect();
         match candidates.len() {
             0 => None,
-            1 => Some(ResolvedTarget {
-                loc: candidates[0].clone(),
-                kind: ResolutionKind::Unique,
-            }),
-            _ => None,
+            1 => {
+                let definition = candidates[0];
+                match self.dep_order.get(from_repo) {
+                    Some(deps) if !deps.contains(&definition.repo) => None,
+                    _ => Some(ResolvedTarget {
+                        loc: definition.clone(),
+                        kind: ResolutionKind::Unique,
+                    }),
+                }
+            }
+            _ => {
+                let deps = self.dep_order.get(from_repo)?;
+                for dep in deps {
+                    if let Some(definition) =
+                        candidates.iter().find(|definition| &definition.repo == dep)
+                    {
+                        return Some(ResolvedTarget {
+                            loc: (*definition).clone(),
+                            kind: ResolutionKind::ManifestOrder,
+                        });
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -4449,6 +4471,89 @@ void run_case(void) { probe(); }
                 workspace_definition("repo-c", "src/helper.c", "helper", 9),
             ],
         );
+
+        let resolved = ws.resolve_external("repo-a", "helper");
+
+        assert!(resolved.is_none());
+    }
+
+    // Setup: repo-a declares repo-c before repo-b, and both define helper.
+    // Action: resolve helper from repo-a with that dependency order.
+    // Checked result: repo-c is selected with ManifestOrder.
+    #[test]
+    fn resolve_external_uses_declared_dependency_order() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![
+                workspace_definition("repo-b", "lib/helper.c", "helper", 7),
+                workspace_definition("repo-c", "src/helper.c", "helper", 9),
+            ],
+        );
+        ws.dep_order.insert(
+            "repo-a".to_string(),
+            vec!["repo-c".to_string(), "repo-b".to_string()],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "helper").unwrap();
+
+        assert_eq!(resolved.kind, ResolutionKind::ManifestOrder);
+        assert_eq!(resolved.loc.repo, "repo-c");
+    }
+
+    // Repo-a declares only repo-b. Repo-b and repo-c define helper.
+    // Resolution from repo-a returns repo-b with ManifestOrder, not Unique
+    // after dependency filtering.
+    #[test]
+    fn resolve_external_marks_a_restricted_definition_manifest_order() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![
+                workspace_definition("repo-b", "lib/helper.c", "helper", 7),
+                workspace_definition("repo-c", "src/helper.c", "helper", 9),
+            ],
+        );
+        ws.dep_order
+            .insert("repo-a".to_string(), vec!["repo-b".to_string()]);
+
+        let resolved = ws.resolve_external("repo-a", "helper").unwrap();
+
+        assert_eq!(resolved.kind, ResolutionKind::ManifestOrder);
+        assert_eq!(resolved.loc.repo, "repo-b");
+    }
+
+    // Repo-a declares repo-b, the only repo defining helper.
+    // Without the global uniqueness check, resolution from repo-a reports
+    // ManifestOrder instead of Unique.
+    #[test]
+    fn resolve_external_keeps_a_globally_unique_definition_unique() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
+        );
+        ws.dep_order
+            .insert("repo-a".to_string(), vec!["repo-b".to_string()]);
+
+        let resolved = ws.resolve_external("repo-a", "helper").unwrap();
+
+        assert_eq!(resolved.kind, ResolutionKind::Unique);
+        assert_eq!(resolved.loc.repo, "repo-b");
+    }
+
+    // Repo-a declares repo-c. Only repo-b defines helper.
+    // Without dependency restriction, resolution from repo-a links repo-b
+    // instead of returning None.
+    #[test]
+    fn resolve_external_rejects_definitions_outside_declared_dependencies() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
+        );
+        ws.dep_order
+            .insert("repo-a".to_string(), vec!["repo-c".to_string()]);
 
         let resolved = ws.resolve_external("repo-a", "helper");
 

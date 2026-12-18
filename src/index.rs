@@ -1545,6 +1545,7 @@ impl CodeIntelEngine {
     fn rebuild_workspace_call_graph(&self) {
         let mut ws = WorkspaceCallGraph {
             roles: self.resolve_roles(),
+            dep_order: self.load_workspace_manifest().dependencies,
             ..Default::default()
         };
         let (kernel_repos, userspace_repos) = self.partition_by_role(&ws.roles);
