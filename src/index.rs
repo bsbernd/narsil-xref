@@ -29,6 +29,7 @@ use crate::response_budget;
 use crate::search::{build_file_doc, ConcurrentSearchIndex, SearchDocument};
 use crate::streaming::StreamingConfig;
 use crate::symbols::{SourceLine, SourceSet, Symbol, SymbolKind};
+use crate::syscall::{syscall_body_of, syscall_define_name};
 
 /// Metadata about an indexed repository
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +514,20 @@ struct RawWorkspaceManifest {
     roles: HashMap<String, serde_json::Value>,
     #[serde(default)]
     dependencies: HashMap<String, Vec<String>>,
+}
+
+/// One `SYSCALL_DEFINEn`/`COMPAT_SYSCALL_DEFINEn` definition site found by
+/// walking a repo's C sources. `index_syscall_definitions` binds each site to
+/// the CallGraph node ordinary indexing synthesised for it, and role inference
+/// reads a nonempty site list as a kernel signal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyscallDefineSite {
+    /// Syscall name, the macro's first argument (`io_uring_enter`).
+    pub name: String,
+    /// Repo-relative file holding the macro call (`io_uring/io_uring.c`).
+    pub file: String,
+    /// Macro call line, 1-based.
+    pub line: usize,
 }
 
 /// The main code intelligence engine
@@ -1194,6 +1209,96 @@ impl CodeIntelEngine {
             }
         }
         manifest
+    }
+
+    /// Every `SYSCALL_DEFINEn`/`COMPAT_SYSCALL_DEFINEn` definition site in
+    /// `repo` — the canonical repo path, the same key `call_graphs` uses —
+    /// sorted by (file, line). Recognition is the `syscall_define_name` +
+    /// `syscall_body_of` pair `try_extract_function` and
+    /// `collect_syscall_symbols` use, so a bare macro use with no body is not
+    /// a site. Each call re-reads and re-parses the repo's C sources; the
+    /// workspace build caches the sites under the repo fingerprint.
+    pub fn find_syscall_define_sites(&self, repo: &str) -> Vec<SyscallDefineSite> {
+        let repo_path = Path::new(repo);
+        let walker = ignore::WalkBuilder::new(repo_path)
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(false)
+            .build();
+
+        let mut sites = Vec::new();
+        for entry in walker.filter_map(|e| e.ok()) {
+            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let path = entry.path();
+            if is_merge_conflict_artifact(path) {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            // is_c_source_ext also accepts "S"/"s" for the compile_commands
+            // filter, but parse_to_tree has no assembly grammar: without this
+            // exclusion every assembly file would fail to parse and warn.
+            if !is_c_source_ext(ext) || matches!(ext, "S" | "s") {
+                continue;
+            }
+            let content = match std::fs::read_to_string(path) {
+                Ok(content) => content,
+                Err(e) => {
+                    warn!(
+                        "Failed to read {} scanning for SYSCALL_DEFINE sites: {}",
+                        path.display(),
+                        e
+                    );
+                    continue;
+                }
+            };
+
+            // A file without SYSCALL_DEFINE in its text cannot contain a
+            // SYSCALL_DEFINE call expression, so the skipped parse loses no site.
+            if !content.contains("SYSCALL_DEFINE") {
+                continue;
+            }
+            let tree = match self.parser.parse_to_tree(path, &content) {
+                Ok(tree) => tree,
+                Err(e) => {
+                    warn!(
+                        "Failed to parse {} scanning for SYSCALL_DEFINE sites: {}",
+                        path.display(),
+                        e
+                    );
+                    continue;
+                }
+            };
+            let file = path
+                .strip_prefix(repo_path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned();
+            let source = content.as_bytes();
+            let mut stack = vec![tree.root_node()];
+            while let Some(node) = stack.pop() {
+                if node.kind() == "call_expression" {
+                    if let (Some(name), Some(_body)) =
+                        (syscall_define_name(node, source), syscall_body_of(node))
+                    {
+                        sites.push(SyscallDefineSite {
+                            name,
+                            file: file.clone(),
+                            line: node.start_position().row + 1,
+                        });
+                    }
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+        }
+        sites.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+        sites
     }
 
     /// Check if background initialization has completed
