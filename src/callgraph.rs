@@ -174,9 +174,13 @@ pub struct SyscallBoundary {
 /// Definitions and call edges that cross repo boundaries in one workspace.
 #[derive(Default)]
 pub struct WorkspaceCallGraph {
-    defs: DashMap<String, Vec<SymbolLocation>>,
-    outbound: DashMap<String, Vec<CrossRepoEdge>>,
-    inbound: DashMap<String, Vec<CrossRepoEdge>>,
+    /// Bare name -> every definition across USERSPACE repos. Pub so the
+    /// workspace build in index.rs fills it directly.
+    pub defs: DashMap<String, Vec<SymbolLocation>>,
+    /// Caller endpoint "repo\0key" -> forward edges.
+    pub outbound: DashMap<String, Vec<CrossRepoEdge>>,
+    /// Callee endpoint "repo\0key" -> reverse edges.
+    pub inbound: DashMap<String, Vec<CrossRepoEdge>>,
     /// Repo key -> role; role_of defaults an absent repo to Userspace.
     pub roles: HashMap<String, RepoRole>,
 }

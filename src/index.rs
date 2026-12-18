@@ -15,7 +15,10 @@ use tracing::{debug, info, warn};
 
 use crate::cache::query_cache::{QueryCache, QueryCacheKey, QueryCacheStats, SearchOptions};
 use crate::cache::{AnalysisCache, AnalysisCacheKey, CacheStats};
-use crate::callgraph::{CallEdge, CallGraph, CallType, RepoRole};
+use crate::callgraph::{
+    bare_name_of, classify_edge, BoundaryVerdict, CallEdge, CallGraph, CallType, RepoRole,
+    SymbolLocation, WorkspaceCallGraph,
+};
 use crate::cfg;
 use crate::dfg;
 use crate::embeddings::EmbeddingEngine;
@@ -530,6 +533,36 @@ pub struct SyscallDefineSite {
     pub line: usize,
 }
 
+/// The fingerprint a repo's cached SYSCALL_DEFINE sites are validated against:
+/// the tuple `fingerprint_matches` compares — git HEAD hash, compile_commands
+/// hash, index-options hash, index logic version.
+type SyscallSitesFingerprint = (Option<String>, Option<String>, String, u32);
+
+/// Userspace directories inside a kernel repo: their nodes federate as
+/// userspace (effective_role below), so the walk never enters them from kernel
+/// code.
+const KERNEL_USERSPACE_DIRS: [&str; 2] = ["tools/", "samples/"];
+
+/// Whether `loc` sits under a KERNEL_USERSPACE_DIRS prefix (repo-relative).
+fn in_kernel_userspace_dir(loc: &SymbolLocation) -> bool {
+    KERNEL_USERSPACE_DIRS
+        .iter()
+        .any(|dir| loc.file_path.starts_with(dir))
+}
+
+/// Effective role of a caller node, not just of its repo: code under
+/// KERNEL_USERSPACE_DIRS inside a kernel repo is userspace and federates as a
+/// userspace source. Without this, selftest calls under tools/ into a
+/// userspace library would count as forbidden kernel-to-userspace and never
+/// link.
+fn effective_role(repo_role: RepoRole, loc: &SymbolLocation) -> RepoRole {
+    if repo_role == RepoRole::Kernel && in_kernel_userspace_dir(loc) {
+        RepoRole::Userspace
+    } else {
+        repo_role
+    }
+}
+
 /// The main code intelligence engine
 pub struct CodeIntelEngine {
     /// Base path for index storage (stored for potential future use)
@@ -551,6 +584,14 @@ pub struct CodeIntelEngine {
     git_repos: DashMap<String, GitRepo>,
     /// Call graphs per repository (when call_graph is enabled)
     call_graphs: DashMap<String, CallGraph>,
+    /// Federated cross-repo call graph derived from the per-repo graphs,
+    /// rebuilt after initial indexing and after any repo rebuild. Queries load
+    /// it wait-free while a rebuild stores a fresh snapshot.
+    workspace_graph: arc_swap::ArcSwap<WorkspaceCallGraph>,
+    /// Cached `find_syscall_define_sites` results per repo, validated against
+    /// the repo fingerprint so a workspace rebuild re-walks only a changed
+    /// repo.
+    syscall_define_sites_cache: DashMap<String, (SyscallSitesFingerprint, Vec<SyscallDefineSite>)>,
     /// Semantic search index
     search_index: Arc<ConcurrentSearchIndex>,
     /// Embedding engine for semantic similarity (TF-IDF)
@@ -807,6 +848,8 @@ impl CodeIntelEngine {
             parser: Arc::new(LanguageParser::new()?),
             git_repos: DashMap::new(),
             call_graphs: DashMap::new(),
+            workspace_graph: arc_swap::ArcSwap::new(Arc::new(WorkspaceCallGraph::default())),
+            syscall_define_sites_cache: DashMap::new(),
             search_index: Arc::new(ConcurrentSearchIndex::new()),
             embedding_engine: Arc::new(EmbeddingEngine::new(options.embedding_dim)),
             options: options.clone(),
@@ -1144,6 +1187,9 @@ impl CodeIntelEngine {
             }
         }
 
+        // All repos are indexed; build the derived cross-repo federation
+        // before the engine reports itself ready for queries.
+        self.rebuild_workspace_call_graph();
         self.initialization_complete.store(true, Ordering::Release);
         info!("Background initialization complete");
         // The initial build's transient buffers (parse trees, cleared content
@@ -1216,10 +1262,32 @@ impl CodeIntelEngine {
     /// sorted by (file, line). Recognition is the `syscall_define_name` +
     /// `syscall_body_of` pair `try_extract_function` and
     /// `collect_syscall_symbols` use, so a bare macro use with no body is not
-    /// a site. Each call re-reads and re-parses the repo's C sources; the
-    /// workspace build caches the sites under the repo fingerprint.
+    /// a site. Results are cached under the repo fingerprint (the tuple
+    /// `fingerprint_matches` compares), so a repeat call re-walks only a
+    /// changed repo; with neither a git HEAD nor a compile_commands.json the
+    /// cache is invalid and the repo is always walked.
     pub fn find_syscall_define_sites(&self, repo: &str) -> Vec<SyscallDefineSite> {
         let repo_path = Path::new(repo);
+        let head_hash = self.git_head_hash(repo_path);
+        let cdb_hash = self.compile_commands_hash(repo_path);
+        // With neither a git HEAD nor a compile_commands.json there is no
+        // fingerprint to prove freshness, so the cache is invalid and the repo
+        // is always walked — the same rule fingerprint_matches applies.
+        let cache_valid = head_hash.is_some() || cdb_hash.is_some();
+        let fingerprint = (
+            head_hash,
+            cdb_hash,
+            self.index_options_hash(repo, repo_path),
+            crate::persist::INDEX_LOGIC_VERSION,
+        );
+        if cache_valid {
+            if let Some(cached) = self.syscall_define_sites_cache.get(repo) {
+                let (cached_fingerprint, cached_sites) = cached.value();
+                if *cached_fingerprint == fingerprint {
+                    return cached_sites.clone();
+                }
+            }
+        }
         let walker = ignore::WalkBuilder::new(repo_path)
             .hidden(true)
             .git_ignore(true)
@@ -1298,6 +1366,8 @@ impl CodeIntelEngine {
             }
         }
         sites.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+        self.syscall_define_sites_cache
+            .insert(repo.to_string(), (fingerprint, sites.clone()));
         sites
     }
 
@@ -1385,6 +1455,67 @@ impl CodeIntelEngine {
         kernel_repos.sort();
         userspace_repos.sort();
         (kernel_repos, userspace_repos)
+    }
+
+    /// Rebuild the workspace federation from the current per-repo call_graphs.
+    /// Called after initial indexing and after any single repo rebuilds. First
+    /// cut: rebuild the whole federation on any repo change; a per-repo
+    /// targeted refresh comes later. This implements passes 1-2 only — the
+    /// syscall boundary and pass 3 (drop counting) land with the
+    /// syscall-boundary patch. Sync and walks files through resolve_roles/inference, so it
+    /// blocks the calling executor thread; the find_syscall_define_sites
+    /// fingerprint cache limits the walk to changed repos.
+    fn rebuild_workspace_call_graph(&self) {
+        let mut ws = WorkspaceCallGraph {
+            roles: self.resolve_roles(),
+            ..Default::default()
+        };
+        let (kernel_repos, userspace_repos) = self.partition_by_role(&ws.roles);
+
+        // Pass 1: global definition index, USERSPACE ONLY. A kernel repo
+        // contributes no targets, not even its tools/ nodes — selftest names
+        // (reader, writer, main) would only add ambiguity.
+        for repo in &userspace_repos {
+            let Some(g) = self.call_graphs.get(repo) else {
+                continue;
+            };
+            for (bare, loc) in g.iter_definitions(repo) {
+                ws.defs.entry(bare).or_default().push(loc);
+            }
+        }
+
+        // Pass 2: promote external leaves to CrossRepoEdge. Sources: every
+        // userspace repo plus the KERNEL_USERSPACE_DIRS nodes of a kernel repo
+        // (effective_role); real kernel nodes are never sources.
+        for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
+            let Some(g) = self.call_graphs.get(repo) else {
+                continue;
+            };
+            for (_, caller_loc) in g.iter_definitions(repo) {
+                let from_role = effective_role(ws.role_of(repo), &caller_loc);
+                if from_role == RepoRole::Kernel {
+                    continue;
+                }
+                for edge in g.get_callees(&caller_loc.key) {
+                    if g.contains_node(&edge.target) {
+                        continue; // intra-repo, already resolved
+                    }
+                    let Some(to) = ws.resolve_external(repo, bare_name_of(&edge.target)) else {
+                        continue;
+                    };
+                    match classify_edge(from_role, ws.role_of(&to.loc.repo)) {
+                        BoundaryVerdict::Allow => {
+                            ws.record_cross_repo(&caller_loc, &to, &edge)
+                        }
+                        _ => unreachable!(
+                            "resolve_external only returns userspace-repo targets and sources are effective-userspace"
+                        ),
+                    }
+                }
+            }
+        }
+
+        self.workspace_graph.store(Arc::new(ws));
     }
 
     /// Check if background initialization has completed
@@ -2906,6 +3037,9 @@ impl CodeIntelEngine {
                 );
             }
         }
+        // The catch-up re-indexed repos above; refresh the derived federation
+        // once per pass, not per repo.
+        self.rebuild_workspace_call_graph();
     }
 
     /// Keep a repo's definition map in step with one changed file.
@@ -3567,6 +3701,7 @@ impl CodeIntelEngine {
         self.analysis_cache.clear();
         self.query_cache.clear();
         let result = self.index_repos().await;
+        self.rebuild_workspace_call_graph();
         self.rebase_memory_baseline();
         result
     }
@@ -3689,6 +3824,7 @@ impl CodeIntelEngine {
             self.indexed_repos_count.fetch_add(1, Ordering::Release);
         }
         self.rebase_memory_baseline();
+        self.rebuild_workspace_call_graph();
         Ok(())
     }
 
@@ -6667,6 +6803,9 @@ impl CodeIntelEngine {
         // compile_commands.json restart that touches no sources leaves count 0).
         if count > 0 {
             self.refresh_memory_snapshot();
+            // One federation rebuild per completed watch batch, not per file
+            // event; the call graphs were updated in the loop above.
+            self.rebuild_workspace_call_graph();
         }
 
         info!(

@@ -104,6 +104,7 @@ hdrhistogram = { version = "7", default-features = false, features = ["serializa
 fs4 = "0.13"  # Cross-platform advisory file locking for the global stats file
 rayon = "1.10"  # Parallel iteration
 dashmap = "6.0"  # Concurrent hashmap
+arc-swap = "1"  # Wait-free Arc swap for the derived workspace call graph
 uuid = { version = "1.0", features = ["v4", "serde"] }  # For generating unique streaming tokens
 
 # LSP integration (native only)
