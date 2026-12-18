@@ -1301,6 +1301,92 @@ impl CodeIntelEngine {
         sites
     }
 
+    /// Whether every named file exists at the root of `repo`, the canonical
+    /// repo path. Role inference reads Kbuild, Kconfig and MAINTAINERS all
+    /// present as a kernel signal.
+    pub fn has_root_files(&self, repo: &str, names: &[&str]) -> bool {
+        names
+            .iter()
+            .all(|name| Path::new(repo).join(name).is_file())
+    }
+
+    /// Role of `repo` when the workspace manifest omits it. Two signals,
+    /// either one sufficient for Kernel: any SYSCALL_DEFINE site in the
+    /// repo's C sources, or Kbuild, Kconfig and MAINTAINERS all present at
+    /// the repo root. Otherwise Userspace.
+    pub fn infer_repo_role(&self, repo: &str) -> RepoRole {
+        if !self.find_syscall_define_sites(repo).is_empty() {
+            return RepoRole::Kernel;
+        }
+        if self.has_root_files(repo, &["Kbuild", "Kconfig", "MAINTAINERS"]) {
+            return RepoRole::Kernel;
+        }
+        RepoRole::Userspace
+    }
+
+    /// Role of every repo with a built call graph: the manifest `roles` entry
+    /// when present, else inference. Manifest keys outside the indexed repos
+    /// are logged and ignored; a known repo without a built graph is logged
+    /// and skipped until it has one. Inference walks the repo's files, so only
+    /// repos with a built graph are visited.
+    pub fn resolve_roles(&self) -> HashMap<String, RepoRole> {
+        let manifest = self.load_workspace_manifest();
+        for repo in manifest.roles.keys() {
+            if !self.repos.contains_key(repo) {
+                warn!(
+                    "workspace manifest: ignoring role for unknown repo {}",
+                    repo
+                );
+            } else if !self.call_graphs.contains_key(repo) {
+                warn!(
+                    "workspace manifest: repo {} has a role but no built call graph yet, skipped",
+                    repo
+                );
+            }
+        }
+        let repos: Vec<String> = self
+            .call_graphs
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut roles = HashMap::new();
+        for repo in repos {
+            let role = match manifest.roles.get(&repo).copied() {
+                Some(role) => role,
+                None => self.infer_repo_role(&repo),
+            };
+            roles.insert(repo, role);
+        }
+        roles
+    }
+
+    /// Split `roles` into (kernel repos, userspace repos), both sorted. A repo
+    /// without a built call graph is logged and skipped. Only a built graph
+    /// supplies definitions, edges or syscall sites to federate.
+    pub fn partition_by_role(
+        &self,
+        roles: &HashMap<String, RepoRole>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut kernel_repos = Vec::new();
+        let mut userspace_repos = Vec::new();
+        for (repo, role) in roles {
+            if !self.call_graphs.contains_key(repo) {
+                warn!(
+                    "workspace roles: repo {} has no built call graph, skipped",
+                    repo
+                );
+                continue;
+            }
+            match role {
+                RepoRole::Kernel => kernel_repos.push(repo.clone()),
+                RepoRole::Userspace => userspace_repos.push(repo.clone()),
+            }
+        }
+        kernel_repos.sort();
+        userspace_repos.sort();
+        (kernel_repos, userspace_repos)
+    }
+
     /// Check if background initialization has completed
     pub fn is_fully_initialized(&self) -> bool {
         self.initialization_complete.load(Ordering::Acquire)
