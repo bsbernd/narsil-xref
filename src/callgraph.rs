@@ -4368,4 +4368,58 @@ void run_case(void) { probe(); }
         assert_eq!(ws.role_of("repo-b"), RepoRole::Kernel);
         assert_eq!(ws.role_of("repo-a"), RepoRole::Userspace);
     }
+
+    // Setup: one C file holding a native and a compat definition of the same
+    // syscall, each body calling its own probe function defined in that file.
+    // Action: build the call graph from the file. Checked result: the two
+    // entries are separate nodes, and each body's call reaches only its own
+    // entry's probe, not the other's.
+    #[test]
+    fn compat_syscall_define_gets_its_own_node() {
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        let content = "static void native_probe(void) {}\n\
+                       static void compat_probe(void) {}\n\
+                       \n\
+                       SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)\n\
+                       {\n\
+                       \tnative_probe();\n\
+                       }\n\
+                       \n\
+                       COMPAT_SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)\n\
+                       {\n\
+                       \tcompat_probe();\n\
+                       }\n";
+        let tree = parser
+            .parse_to_tree(std::path::Path::new("t.c"), content)
+            .unwrap();
+        graph
+            .build_from_files(&[("t.c".to_string(), content.to_string(), tree)])
+            .unwrap();
+
+        assert!(graph.contains_node("t.c::ioctl"));
+        assert!(graph.contains_node("t.c::compat_sys_ioctl"));
+        let native_callees = graph.get_callees("t.c::ioctl");
+        assert!(
+            native_callees
+                .iter()
+                .any(|edge| edge.target.ends_with("native_probe")),
+            "t.c::ioctl should reach native_probe — got {:?}",
+            native_callees.iter().map(|e| &e.target).collect::<Vec<_>>()
+        );
+        assert!(!native_callees
+            .iter()
+            .any(|edge| edge.target.ends_with("compat_probe")));
+        let compat_callees = graph.get_callees("t.c::compat_sys_ioctl");
+        assert!(
+            compat_callees
+                .iter()
+                .any(|edge| edge.target.ends_with("compat_probe")),
+            "t.c::compat_sys_ioctl should reach compat_probe — got {:?}",
+            compat_callees.iter().map(|e| &e.target).collect::<Vec<_>>()
+        );
+        assert!(!compat_callees
+            .iter()
+            .any(|edge| edge.target.ends_with("native_probe")));
+    }
 }

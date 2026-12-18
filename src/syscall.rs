@@ -8,7 +8,9 @@
 //! call in its body are therefore absent from the call graph and the symbol index.
 //!
 //! These helpers recognise that stable error-recovery shape so both subsystems can
-//! synthesise a normal function named after the syscall (the macro's first argument).
+//! synthesise a normal function named after the syscall (the macro's first argument;
+//! `compat_sys_<name>` for `COMPAT_SYSCALL_DEFINEn`, so a native and a compat entry
+//! for the same syscall in one file get separate nodes).
 
 use tree_sitter::Node;
 
@@ -25,6 +27,9 @@ pub(crate) fn is_syscall_define_macro(name: &str) -> bool {
 
 /// If `call` is a `SYSCALL_DEFINE` invocation, return the declared syscall name —
 /// the macro's first argument. `SYSCALL_DEFINE0(sync)` yields `sync`.
+/// `COMPAT_SYSCALL_DEFINEn(name, ...)` yields `compat_sys_<name>`, the kernel's own
+/// symbol for the compat entry, so the native and compat definitions of one syscall
+/// in the same file (e.g. `ioctl` in fs/ioctl.c) land on separate nodes.
 pub(crate) fn syscall_define_name(call: Node, source: &[u8]) -> Option<String> {
     if call.kind() != "call_expression" {
         return None;
@@ -33,7 +38,8 @@ pub(crate) fn syscall_define_name(call: Node, source: &[u8]) -> Option<String> {
     if function.kind() != "identifier" {
         return None;
     }
-    if !is_syscall_define_macro(function.utf8_text(source).ok()?) {
+    let macro_name = function.utf8_text(source).ok()?;
+    if !is_syscall_define_macro(macro_name) {
         return None;
     }
     let arguments = call.child_by_field_name("arguments")?;
@@ -42,7 +48,11 @@ pub(crate) fn syscall_define_name(call: Node, source: &[u8]) -> Option<String> {
     if name_node.kind() != "identifier" {
         return None;
     }
-    Some(name_node.utf8_text(source).ok()?.to_string())
+    let name = name_node.utf8_text(source).ok()?;
+    if macro_name.starts_with("COMPAT_SYSCALL_DEFINE") {
+        return Some(format!("compat_sys_{}", name));
+    }
+    Some(name.to_string())
 }
 
 /// Given the `SYSCALL_DEFINE` `call_expression`, return the `{ body }` that follows
@@ -129,6 +139,38 @@ SYSCALL_DEFINE3(io_uring_enter, unsigned int, fd, u32, to_submit, u32, flags)
         assert_eq!(
             syscall_name_for_body(body, code.as_bytes()).as_deref(),
             Some("io_uring_enter")
+        );
+    }
+
+    // Setup: one syscall defined natively and once through the compat macro,
+    // the fs/ioctl.c shape where both definitions used to share a single node.
+    // Action: parse each definition and read the name its macro call and body
+    // yield. Checked result: the compat entry is compat_sys_ioctl, the native
+    // entry keeps the bare ioctl.
+    #[test]
+    fn compat_define_yields_compat_sys_name() {
+        let native = "SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)\n{\n\treturn 0;\n}\n";
+        let compat = "COMPAT_SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)\n{\n\treturn 0;\n}\n";
+        let parser = LanguageParser::new().unwrap();
+        let native_tree = parser.parse_to_tree(Path::new("t.c"), native).unwrap();
+        let compat_tree = parser.parse_to_tree(Path::new("t.c"), compat).unwrap();
+        let native_call =
+            first_call_expression(native_tree.root_node()).expect("call_expression present");
+        let compat_call =
+            first_call_expression(compat_tree.root_node()).expect("call_expression present");
+
+        assert_eq!(
+            syscall_define_name(native_call, native.as_bytes()).as_deref(),
+            Some("ioctl")
+        );
+        assert_eq!(
+            syscall_define_name(compat_call, compat.as_bytes()).as_deref(),
+            Some("compat_sys_ioctl")
+        );
+        let compat_body = syscall_body_of(compat_call).expect("body present");
+        assert_eq!(
+            syscall_name_for_body(compat_body, compat.as_bytes()).as_deref(),
+            Some("compat_sys_ioctl")
         );
     }
 
