@@ -744,3 +744,285 @@ async fn cross_repo_output_applies_exclude_tests_and_the_list_cap() {
         "the cap footer must page the same workspace query: {capped}"
     );
 }
+
+/// Kernel-role marker files: role inference reads Kbuild, Kconfig and
+/// MAINTAINERS all present at the repo root as a kernel signal.
+fn mark_kernel_repo(repo: &Path) {
+    for name in ["Kbuild", "Kconfig", "MAINTAINERS"] {
+        write_file(repo, name, "");
+    }
+}
+
+/// Tests that write a workspace manifest serialize on this lock: the manifest
+/// path is relative to the process working directory, so each such test
+/// points the working directory at its own tempdir for the engine build.
+static MANIFEST_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Setup: userspace repo U includes <linux/ublk_cmd.h> and submits
+/// IORING_OP_URING_CMD through io_uring_prep_uring_cmd; kernel-role repo K
+/// defines ublk_ctrl_uring_cmd. Action: walk workspace callees from U's submit and
+/// workspace callers of K's handler. Checked result: the callees walk reaches
+/// K's ublk_ctrl_uring_cmd over the recorded cross-repo edge, and the callers walk
+/// lists U's submit (the inbound reversal).
+#[tokio::test]
+async fn uring_cmd_walk_crosses_to_the_header_named_handler() {
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#include <linux/ublk_cmd.h>\nvoid submit(void)\n{\n\tio_uring_prep_uring_cmd(0, 0);\n}\n",
+    );
+    write_file(
+        repo_k.path(),
+        "k.c",
+        "int ublk_ctrl_uring_cmd(void) { return 0; }\n",
+    );
+    mark_kernel_repo(repo_k.path());
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_u, "submit", 8)
+        .await
+        .expect("workspace callees");
+    assert!(
+        reached(&out, &key_k, "::ublk_ctrl_uring_cmd"),
+        "walk must reach the handler named by the included header: {:?}",
+        keys(&out)
+    );
+
+    let (callers, _) = engine
+        .get_callers_workspace(&key_k, "ublk_ctrl_uring_cmd", 8)
+        .await
+        .expect("workspace callers");
+    assert!(
+        reached(&callers, &key_u, "::submit"),
+        "handler must list its userspace submitter: {:?}",
+        keys(&callers)
+    );
+}
+
+/// Setup: userspace repo U includes <linux/acme_cmd.h> and assigns
+/// IORING_OP_URING_CMD to sqe.opcode directly; a user manifest row maps that
+/// header to acme_uring_cmd, which kernel-role repo K defines. Action: build
+/// the engine with the working directory on the manifest and walk workspace
+/// callees from U's submit. Checked result: the walk reaches K's
+/// acme_uring_cmd; without the user row the header maps to nothing.
+#[tokio::test]
+async fn uring_cmd_user_manifest_row_maps_a_new_header() {
+    let _guard = MANIFEST_DIR_LOCK.lock().unwrap();
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    let manifest_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#include <linux/acme_cmd.h>\nstruct io_uring_sqe { int opcode; };\nvoid submit(void)\n{\n\tstruct io_uring_sqe sqe;\n\tsqe.opcode = IORING_OP_URING_CMD;\n}\n",
+    );
+    write_file(repo_k.path(), "k.c", "int acme_uring_cmd(void) { return 0; }\n");
+    mark_kernel_repo(repo_k.path());
+    write_file(
+        manifest_dir.path(),
+        ".narsil/workspace.json",
+        "{\"uring_cmd_handlers\": {\"linux/acme_cmd.h\": [\"acme_uring_cmd\"]}}",
+    );
+    let previous_dir = std::env::current_dir().unwrap();
+    std::env::set_current_dir(manifest_dir.path()).unwrap();
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    std::env::set_current_dir(previous_dir).unwrap();
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_u, "submit", 8)
+        .await
+        .expect("workspace callees");
+    assert!(
+        reached(&out, &key_k, "::acme_uring_cmd"),
+        "walk must reach the handler named by the user manifest row: {:?}",
+        keys(&out)
+    );
+}
+
+/// Setup: userspace repo U includes <linux/nvme_ioctl.h> and submits via
+/// io_uring_prep_uring_cmd; a user manifest row replaces the built-in
+/// nvme_ioctl.h handler list with ["my_nvme_handler"]. Kernel-role repo K
+/// defines both my_nvme_handler and the built-in nvme_dev_uring_cmd. Action:
+/// build the engine with the working directory on the manifest and walk
+/// workspace callees. Checked result: the edge goes to the override handler,
+/// and no built-in handler is reached.
+#[tokio::test]
+async fn uring_cmd_user_row_overrides_a_builtin_header() {
+    let _guard = MANIFEST_DIR_LOCK.lock().unwrap();
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    let manifest_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#include <linux/nvme_ioctl.h>\nvoid submit(void)\n{\n\tio_uring_prep_uring_cmd(0, 0);\n}\n",
+    );
+    write_file(
+        repo_k.path(),
+        "k.c",
+        "int my_nvme_handler(void) { return 0; }\nint nvme_dev_uring_cmd(void) { return 0; }\n",
+    );
+    mark_kernel_repo(repo_k.path());
+    write_file(
+        manifest_dir.path(),
+        ".narsil/workspace.json",
+        "{\"uring_cmd_handlers\": {\"linux/nvme_ioctl.h\": [\"my_nvme_handler\"]}}",
+    );
+    let previous_dir = std::env::current_dir().unwrap();
+    std::env::set_current_dir(manifest_dir.path()).unwrap();
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    std::env::set_current_dir(previous_dir).unwrap();
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_u, "submit", 8)
+        .await
+        .expect("workspace callees");
+    assert!(
+        reached(&out, &key_k, "::my_nvme_handler"),
+        "walk must reach the override handler: {:?}",
+        keys(&out)
+    );
+    assert!(
+        !reached(&out, &key_k, "::nvme_dev_uring_cmd"),
+        "the user row replaces the whole built-in list: {:?}",
+        keys(&out)
+    );
+}
+
+/// Setup: userspace repo U includes <linux/fuse.h> and submits via
+/// io_uring_prep_uring_cmd; kernel-role repo K defines no fuse_uring_cmd.
+/// Action: dispatch get_callees cross_repo from U's submit. Checked result:
+/// no edge into K, and the build totals count one unresolved URING_CMD
+/// handler lookup.
+#[tokio::test]
+async fn uring_cmd_unresolved_handler_is_counted_not_linked() {
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#include <linux/fuse.h>\nvoid submit(void)\n{\n\tio_uring_prep_uring_cmd(0, 0);\n}\n",
+    );
+    write_file(repo_k.path(), "k.c", "int kunrelated(void) { return 0; }\n");
+    mark_kernel_repo(repo_k.path());
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+    let registry = ToolRegistry::new();
+
+    let answer = registry
+        .dispatch("get_callees", &engine, cross_repo_args(&key_u, "submit"))
+        .await
+        .expect("workspace callees");
+    assert!(
+        !answer.contains(&key_k),
+        "no handler node exists, so no edge may appear: {answer}"
+    );
+    assert!(
+        answer.contains("1 uring-cmd-handler-unresolved"),
+        "the missing handler must be counted: {answer}"
+    );
+}
+
+/// Setup: userspace repo U assigns IORING_OP_URING_CMD to sqe->opcode but
+/// includes only <stdio.h>, no mapped header; kernel-role repo K does define
+/// ublk_ctrl_uring_cmd. Action: dispatch get_callees cross_repo from U's submit.
+/// Checked result: no edge into K and no unresolved-handler count; the
+/// opcode alone never links without a mapped include.
+#[tokio::test]
+async fn uring_cmd_without_a_mapped_include_is_not_counted() {
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#include <stdio.h>\nstruct io_uring_sqe { int opcode; };\nvoid submit(void)\n{\n\tstruct io_uring_sqe *sqe;\n\tsqe->opcode = IORING_OP_URING_CMD;\n}\n",
+    );
+    write_file(
+        repo_k.path(),
+        "k.c",
+        "int ublk_ctrl_uring_cmd(void) { return 0; }\n",
+    );
+    mark_kernel_repo(repo_k.path());
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+    let registry = ToolRegistry::new();
+
+    let answer = registry
+        .dispatch("get_callees", &engine, cross_repo_args(&key_u, "submit"))
+        .await
+        .expect("workspace callees");
+    assert!(
+        !answer.contains(&key_k),
+        "no mapped include means no edge, even with a handler node present: {answer}"
+    );
+    assert!(
+        answer.contains("0 uring-cmd-handler-unresolved"),
+        "an unmapped include must not be counted: {answer}"
+    );
+}
+
+/// Setup: userspace repo U includes <linux/ublk_cmd.h> and submits via
+/// io_uring_prep_uring_cmd; the built-in row names three handlers, and
+/// kernel-role repo K defines two of them (ublk_ctrl_uring_cmd,
+/// ublk_ch_uring_cmd) but not ublk_ch_batch_io_uring_cmd. Action: walk
+/// workspace callees from U's submit and dispatch get_callees cross_repo.
+/// Checked result: the walk reaches each defined handler, and the build
+/// totals count one unresolved handler: one site times one missing name.
+#[tokio::test]
+async fn uring_cmd_list_links_defined_handlers_and_counts_the_missing_one() {
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#include <linux/ublk_cmd.h>\nvoid submit(void)\n{\n\tio_uring_prep_uring_cmd(0, 0);\n}\n",
+    );
+    write_file(
+        repo_k.path(),
+        "k.c",
+        "int ublk_ctrl_uring_cmd(void) { return 0; }\nint ublk_ch_uring_cmd(void) { return 0; }\n",
+    );
+    mark_kernel_repo(repo_k.path());
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_u, "submit", 8)
+        .await
+        .expect("workspace callees");
+    for handler in ["::ublk_ctrl_uring_cmd", "::ublk_ch_uring_cmd"] {
+        assert!(
+            reached(&out, &key_k, handler),
+            "walk must reach each defined handler: {:?}",
+            keys(&out)
+        );
+    }
+
+    let registry = ToolRegistry::new();
+    let answer = registry
+        .dispatch("get_callees", &engine, cross_repo_args(&key_u, "submit"))
+        .await
+        .expect("workspace callees");
+    assert!(
+        answer.contains("1 uring-cmd-handler-unresolved"),
+        "one site times one missing handler name must count once: {answer}"
+    );
+}

@@ -17,8 +17,8 @@ use crate::cache::query_cache::{QueryCache, QueryCacheKey, QueryCacheStats, Sear
 use crate::cache::{AnalysisCache, AnalysisCacheKey, CacheStats};
 use crate::callgraph::{
     bare_name_of, classify_edge, endpoint_id, BoundaryVerdict, CallEdge, CallGraph, CallType,
-    DropCounts, RepoRole, ResolutionKind, SymbolLocation, SyscallBoundary, SyscallEdge,
-    WorkspaceCallGraph,
+    DropCounts, RepoRole, ResolutionKind, ResolvedTarget, SymbolLocation, SyscallBoundary,
+    SyscallEdge, WorkspaceCallGraph,
 };
 use crate::cfg;
 use crate::dfg;
@@ -499,7 +499,7 @@ impl IndexUpdateLeases {
 
 /// Workspace federation settings from `.narsil/workspace.json` (optional).
 /// A missing or unparseable file means no manifest: every field defaults.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 pub struct WorkspaceManifest {
     /// Repo key -> role; a repo absent from the map is userspace.
     #[serde(default)]
@@ -507,6 +507,30 @@ pub struct WorkspaceManifest {
     /// Repo key -> repos its bare names may resolve into, in declared order.
     #[serde(default)]
     pub dependencies: HashMap<String, Vec<String>>,
+    /// UAPI header -> kernel handlers for IORING_OP_URING_CMD submissions.
+    #[serde(default)]
+    pub uring_cmd_handlers: HashMap<String, Vec<String>>,
+}
+
+/// The default carries the built-in handler table: a missing manifest must
+/// still link URING_CMD submissions, so load_workspace_manifest's early
+/// returns need no special case.
+impl Default for WorkspaceManifest {
+    fn default() -> Self {
+        Self {
+            roles: HashMap::new(),
+            dependencies: HashMap::new(),
+            uring_cmd_handlers: CallGraph::URING_CMD_HANDLERS
+                .iter()
+                .map(|(header, handlers)| {
+                    (
+                        header.to_string(),
+                        handlers.iter().map(|handler| handler.to_string()).collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
 }
 
 /// On-disk manifest shape with role values left untyped, so one value outside
@@ -518,6 +542,8 @@ struct RawWorkspaceManifest {
     roles: HashMap<String, serde_json::Value>,
     #[serde(default)]
     dependencies: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    uring_cmd_handlers: HashMap<String, Vec<String>>,
 }
 
 /// One `SYSCALL_DEFINEn`/`COMPAT_SYSCALL_DEFINEn` definition site found by
@@ -660,6 +686,9 @@ pub struct CodeIntelEngine {
     /// Repos already warned that inline-asm syscall traps are not detectable,
     /// so that warning fires once per repo, not once per rebuild.
     inline_asm_trap_warned: dashmap::DashSet<String>,
+    /// URING_CMD handler names already warned as unresolvable, so that warning
+    /// fires once per name, not once per rebuild.
+    uring_cmd_handler_warned: dashmap::DashSet<String>,
     /// Cached `find_syscall_define_sites` results per repo, validated against
     /// the repo fingerprint so a workspace rebuild re-walks only a changed
     /// repo.
@@ -923,6 +952,7 @@ impl CodeIntelEngine {
             workspace_graph: arc_swap::ArcSwap::new(Arc::new(WorkspaceCallGraph::default())),
             syscall_boundary: arc_swap::ArcSwap::new(Arc::new(SyscallBoundary::default())),
             inline_asm_trap_warned: dashmap::DashSet::new(),
+            uring_cmd_handler_warned: dashmap::DashSet::new(),
             syscall_define_sites_cache: DashMap::new(),
             search_index: Arc::new(ConcurrentSearchIndex::new()),
             embedding_engine: Arc::new(EmbeddingEngine::new(options.embedding_dim)),
@@ -1315,6 +1345,10 @@ impl CodeIntelEngine {
             dependencies: raw.dependencies,
             ..Default::default()
         };
+        // A user row replaces the whole built-in list on the same header key.
+        for (header, handlers) in raw.uring_cmd_handlers {
+            manifest.uring_cmd_handlers.insert(header, handlers);
+        }
         for (repo, value) in raw.roles {
             match serde_json::from_value::<RepoRole>(value) {
                 Ok(role) => {
@@ -1625,6 +1659,89 @@ impl CodeIntelEngine {
             }
         }
 
+        // URING_CMD submissions: liburing hides the trap behind plain
+        // functions, so the syscall walk never sees them. Join each recorded
+        // site to the kernel handlers its file's includes name; with no
+        // kernel-role repo indexed there is nothing to join, silently.
+        if !kernel_repos.is_empty() {
+            let handler_table = self.load_workspace_manifest().uring_cmd_handlers;
+            for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
+                let Some(g) = self.call_graphs.get(repo) else {
+                    continue;
+                };
+                for (call_file, raw) in g.raw_uring_cmd_files() {
+                    // The first mapped include names the handler list; a file
+                    // with no mapped include yields no edge and no count.
+                    let Some(handlers) = raw
+                        .includes
+                        .iter()
+                        .find_map(|include| handler_table.get(include))
+                    else {
+                        continue;
+                    };
+                    for handler in handlers {
+                        let mut targets = Vec::new();
+                        for kernel_repo in &kernel_repos {
+                            let Some(kernel_graph) = self.call_graphs.get(kernel_repo) else {
+                                continue;
+                            };
+                            for key in kernel_graph.lookup_by_name(handler) {
+                                targets.push(kernel_graph.location_of(kernel_repo, &key));
+                            }
+                        }
+                        for site in &raw.sites {
+                            // The walk recorded the site only under an existing
+                            // caller node; skip defensively when the graph changed.
+                            if !g.contains_node(&site.caller_key) {
+                                continue;
+                            }
+                            let from = g.location_of(repo, &site.caller_key);
+                            if effective_role(ws.role_of(repo), &from) == RepoRole::Kernel {
+                                continue;
+                            }
+                            match targets.len() {
+                                1 => ws.record_cross_repo(
+                                    &from,
+                                    &ResolvedTarget {
+                                        loc: targets[0].clone(),
+                                        kind: ResolutionKind::UringCmd,
+                                    },
+                                    &CallEdge {
+                                        target: handler.clone(),
+                                        file_path: call_file.clone(),
+                                        line: site.call_line,
+                                        column: 0,
+                                        call_type: CallType::Direct,
+                                        scope_hint: None,
+                                        confirmed_by: SourceSet::TREE_SITTER,
+                                        line_conflicts: Vec::new(),
+                                    },
+                                ),
+                                0 => {
+                                    if self.uring_cmd_handler_warned.insert(handler.clone()) {
+                                        warn!(
+                                            "workspace: URING_CMD handler {} named in {} has no definition in any kernel repo",
+                                            handler, call_file
+                                        );
+                                    }
+                                    ws.dropped.uring_cmd_handler_unresolved += 1;
+                                }
+                                _ => {
+                                    if self.uring_cmd_handler_warned.insert(handler.clone()) {
+                                        warn!(
+                                            "workspace: URING_CMD handler {} named in {} is ambiguous: {} kernel definitions",
+                                            handler, call_file, targets.len()
+                                        );
+                                    }
+                                    ws.dropped.uring_cmd_handler_unresolved += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Pass 3: count the boundary attempts that must not link. Runs after
         // the boundary exists, so syscall_only counts against the boundary
         // names, never against the kernel's whole symbol table. Sources are
@@ -1835,6 +1952,17 @@ impl CodeIntelEngine {
                         match classify_edge(loc_role, ws.role_of(&edge.to.repo)) {
                             BoundaryVerdict::Allow => successors
                                 .push((edge.to.clone(), WalkEdgeKind::CrossRepo(edge.resolved_by))),
+                            // A URING_CMD handler edge is the permitted
+                            // userspace->kernel crossing for opcode
+                            // submissions, like the syscall gateway.
+                            BoundaryVerdict::SyscallOnly
+                                if edge.resolved_by == ResolutionKind::UringCmd =>
+                            {
+                                successors.push((
+                                    edge.to.clone(),
+                                    WalkEdgeKind::CrossRepo(edge.resolved_by),
+                                ))
+                            }
                             BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
                             BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
                         }
@@ -1857,6 +1985,15 @@ impl CodeIntelEngine {
                                 edge.from.clone(),
                                 WalkEdgeKind::CrossRepo(edge.resolved_by),
                             )),
+                            // The reversal of the permitted URING_CMD crossing.
+                            BoundaryVerdict::SyscallOnly
+                                if edge.resolved_by == ResolutionKind::UringCmd =>
+                            {
+                                successors.push((
+                                    edge.from.clone(),
+                                    WalkEdgeKind::CrossRepo(edge.resolved_by),
+                                ))
+                            }
                             BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
                             BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
                         }
@@ -11614,6 +11751,7 @@ fn walk_edge_tag(kind: WalkEdgeKind) -> &'static str {
         WalkEdgeKind::KernelIntra => "[kernel intra]",
         WalkEdgeKind::CrossRepo(ResolutionKind::Unique) => "[cross-repo, Unique]",
         WalkEdgeKind::CrossRepo(ResolutionKind::ManifestOrder) => "[cross-repo, ManifestOrder]",
+        WalkEdgeKind::CrossRepo(ResolutionKind::UringCmd) => "[cross-repo, UringCmd]",
         WalkEdgeKind::SyscallGateway => "[syscall gateway]",
     }
 }
@@ -11636,13 +11774,15 @@ fn not_ready_note(not_ready: &[String]) -> String {
 fn workspace_counts_footer(walk_stats: &DropCounts, build_dropped: &DropCounts) -> String {
     format!(
         "(this walk: {} kernel->user, {} syscall-only; build totals: {} kernel->user, \
-         {} syscall-only-by-name, {} ambiguous, {} trap-number-not-literal)\n",
+         {} syscall-only-by-name, {} ambiguous, {} trap-number-not-literal, \
+         {} uring-cmd-handler-unresolved)\n",
         walk_stats.kernel_to_user,
         walk_stats.syscall_only,
         build_dropped.kernel_to_user,
         build_dropped.syscall_only,
         build_dropped.ambiguous,
-        build_dropped.trap_number_not_literal
+        build_dropped.trap_number_not_literal,
+        build_dropped.uring_cmd_handler_unresolved
     )
 }
 

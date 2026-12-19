@@ -106,6 +106,7 @@ pub struct CrossRepoEdge {
 pub enum ResolutionKind {
     Unique,        // exactly one external def before dependency filtering. High confidence.
     ManifestOrder, // multiple external defs; picked by manifest dependency order. Medium.
+    UringCmd,      // IORING_OP_URING_CMD submission; bound by UAPI header, not by name.
 }
 
 /// A bare external name bound to a definition: the location plus how it was bound.
@@ -187,6 +188,28 @@ pub(crate) struct RawSyscallSite {
     pub call_line: usize,
 }
 
+/// An IORING_OP_URING_CMD submission site as the call walk collected it,
+/// before the workspace join. The handler is not resolved here: the file's
+/// includes name it, and the walk captures those in the same pass.
+#[derive(Debug, Clone)]
+pub(crate) struct RawUringCmdSite {
+    /// Qualified key of the enclosing function.
+    pub caller_key: String,
+    /// Submission-site line, 1-based.
+    pub call_line: usize,
+}
+
+/// One file's URING_CMD submission sites plus the #include <...> paths the
+/// walk captured beside them; the join matches the includes against the
+/// handler table, so a user-configured header works without re-walking.
+#[derive(Debug, Clone)]
+pub(crate) struct RawUringCmdFile {
+    /// Header paths as written in #include <...>, without the brackets.
+    pub includes: Vec<String>,
+    /// Submission sites in this file.
+    pub sites: Vec<RawUringCmdSite>,
+}
+
 /// Definitions and call edges that cross repo boundaries in one workspace.
 #[derive(Default)]
 pub struct WorkspaceCallGraph {
@@ -217,6 +240,10 @@ pub struct DropCounts {
     pub ambiguous: usize,
     /// Trap-wrapper calls whose number is not a __NR_*/SYS_* literal.
     pub trap_number_not_literal: usize,
+    /// URING_CMD submission sites whose header row names a handler no kernel
+    /// repo defines, or defines more than once; counted once per site per
+    /// handler name.
+    pub uring_cmd_handler_unresolved: usize,
 }
 
 impl WorkspaceCallGraph {
@@ -327,6 +354,10 @@ pub struct CallGraph {
     /// read by the engine's syscall-site detection, dropped per file in
     /// remove_file_edges like the degraded regions.
     syscall_sites: DashMap<String, Vec<RawSyscallSite>>,
+    /// Call file -> URING_CMD submission sites and the file's includes, read
+    /// by the engine's workspace join, dropped per file in remove_file_edges
+    /// like the syscall sites.
+    uring_cmd_files: DashMap<String, RawUringCmdFile>,
 }
 
 impl Default for CallGraph {
@@ -382,6 +413,19 @@ fn raw_site_vec_map_heap_bytes(map: &DashMap<String, Vec<RawSyscallSite>>) -> us
         .sum()
 }
 
+/// Heap behind one `RawUringCmdFile`: the include and site Vec buffers plus
+/// the strings they hold.
+fn uring_cmd_file_heap_bytes(file: &RawUringCmdFile) -> usize {
+    file.includes.capacity() * std::mem::size_of::<String>()
+        + file.includes.iter().map(String::capacity).sum::<usize>()
+        + file.sites.capacity() * std::mem::size_of::<RawUringCmdSite>()
+        + file
+            .sites
+            .iter()
+            .map(|site| site.caller_key.capacity())
+            .sum::<usize>()
+}
+
 /// An identifier, a parenthesised parameter list, and an opening brace — the
 /// shape of a function signature immediately followed by its body. Cheap
 /// stand-in for re-parsing an `ERROR` node's text.
@@ -426,6 +470,7 @@ impl CallGraph {
             name_index: DashMap::new(),
             degraded: DashMap::new(),
             syscall_sites: DashMap::new(),
+            uring_cmd_files: DashMap::new(),
         }
     }
 
@@ -476,7 +521,15 @@ impl CallGraph {
             hashmap_table_bytes::<String, Vec<RawSyscallSite>>(self.syscall_sites.len())
                 + raw_site_vec_map_heap_bytes(&self.syscall_sites);
 
-        nodes + file_functions + name_index + degraded + syscall_sites
+        let uring_cmd_files =
+            hashmap_table_bytes::<String, RawUringCmdFile>(self.uring_cmd_files.len())
+                + self
+                    .uring_cmd_files
+                    .iter()
+                    .map(|entry| entry.key().capacity() + uring_cmd_file_heap_bytes(entry.value()))
+                    .sum::<usize>();
+
+        nodes + file_functions + name_index + degraded + syscall_sites + uring_cmd_files
     }
 
     /// Build call graph from parsed files
@@ -609,6 +662,7 @@ impl CallGraph {
     ) {
         self.degraded.remove(file_path);
         self.syscall_sites.remove(file_path);
+        self.uring_cmd_files.remove(file_path);
 
         let function_names = self
             .file_functions
@@ -1069,6 +1123,32 @@ impl CallGraph {
         Ok(())
     }
 
+    /// UAPI header -> kernel handlers for IORING_OP_URING_CMD submissions.
+    /// liburing hides the trap behind plain functions, so without this table
+    /// the workspace join cannot name the kernel handlers and io_uring users
+    /// stay invisible to the boundary.
+    pub(crate) const URING_CMD_HANDLERS: &[(&str, &[&str])] = &[
+        (
+            "linux/ublk_cmd.h",
+            &[
+                "ublk_ctrl_uring_cmd",
+                "ublk_ch_uring_cmd",
+                "ublk_ch_batch_io_uring_cmd",
+            ],
+        ),
+        (
+            "linux/nvme_ioctl.h",
+            &[
+                "nvme_dev_uring_cmd",
+                "nvme_ns_chr_uring_cmd",
+                "nvme_ns_head_chr_uring_cmd",
+            ],
+        ),
+        ("linux/fuse.h", &["fuse_uring_cmd"]),
+        ("linux/btrfs.h", &["btrfs_uring_cmd"]),
+        ("linux/blkdev.h", &["blkdev_uring_cmd"]),
+    ];
+
     /// True for a trap-wrapper callee name: `syscall` or `__syscall` exactly,
     /// or `syscall`, `__syscall`, `__do_syscall` followed by a single digit
     /// 0-6 (`syscall0..6`, `__syscall0..6`, `__do_syscall0..6`).
@@ -1133,6 +1213,28 @@ impl CallGraph {
             });
     }
 
+    /// True when `node` is an assignment_expression storing IORING_OP_URING_CMD
+    /// into an opcode field (`sqe->opcode = IORING_OP_URING_CMD`). Any other
+    /// opcode or target never matches, so plain io_uring traffic stays out of
+    /// the URING_CMD join.
+    fn is_uring_cmd_opcode_assignment(node: Node, source: &[u8]) -> bool {
+        let Some(left) = node.child_by_field_name("left") else {
+            return false;
+        };
+        if left.kind() != "field_expression" {
+            return false;
+        }
+        let opcode_field = left
+            .child_by_field_name("field")
+            .and_then(|field| field.utf8_text(source).ok())
+            == Some("opcode");
+        let uring_cmd_opcode = node
+            .child_by_field_name("right")
+            .and_then(|right| right.utf8_text(source).ok())
+            == Some("IORING_OP_URING_CMD");
+        opcode_field && uring_cmd_opcode
+    }
+
     fn walk_for_calls(
         &self,
         cursor: &mut tree_sitter::TreeCursor,
@@ -1146,9 +1248,31 @@ impl CallGraph {
         // top-level calls after a function body get charged to that function.
         let mut scope_stack: Vec<(usize, Option<String>)> = Vec::new();
         let mut depth: usize = 0;
+        // Includes and submission sites are buffered and stored together when
+        // the file walk ends: the join reads the includes beside the sites,
+        // and a file with no submission stores nothing.
+        let mut includes: Vec<String> = Vec::new();
+        let mut uring_cmd_sites: Vec<RawUringCmdSite> = Vec::new();
         loop {
             let node = cursor.node();
             let kind = node.kind();
+
+            // Capture #include <...> paths for the URING_CMD join; the node
+            // text keeps the angle brackets the handler table keys omit.
+            if kind == "preproc_include" {
+                if let Some(lib) = node
+                    .child_by_field_name("path")
+                    .filter(|include_path| include_path.kind() == "system_lib_string")
+                {
+                    if let Ok(text) = lib.utf8_text(source) {
+                        includes.push(
+                            text.trim_start_matches('<')
+                                .trim_end_matches('>')
+                                .to_string(),
+                        );
+                    }
+                }
+            }
 
             // Leave any function scope whose definition node sits at or above the
             // current depth: a node at depth d cannot be inside such a function.
@@ -1223,6 +1347,14 @@ impl CallGraph {
                                 caller_key.as_str(),
                                 &edge,
                             );
+                            // liburing hides the trap behind a plain function,
+                            // so the trap-wrapper check above never sees it.
+                            if edge.target == "io_uring_prep_uring_cmd" {
+                                uring_cmd_sites.push(RawUringCmdSite {
+                                    caller_key: caller_key.clone(),
+                                    call_line: edge.line,
+                                });
+                            }
                         }
 
                         // Add to callee's incoming calls
@@ -1239,6 +1371,18 @@ impl CallGraph {
                             });
                         }
                     }
+                }
+            }
+
+            // A hand-written SQE opcode assignment instead of the liburing
+            // helper: without this check the join misses those submissions.
+            if kind == "assignment_expression" && Self::is_uring_cmd_opcode_assignment(node, source)
+            {
+                if let Some(ref caller_key) = current_function {
+                    uring_cmd_sites.push(RawUringCmdSite {
+                        caller_key: caller_key.clone(),
+                        call_line: node.start_position().row + 1,
+                    });
                 }
             }
 
@@ -1266,6 +1410,17 @@ impl CallGraph {
 
             loop {
                 if depth == 0 {
+                    // Store the includes only beside actual sites: a file with
+                    // no submission has nothing for the join to read.
+                    if !uring_cmd_sites.is_empty() {
+                        self.uring_cmd_files.insert(
+                            path.to_string(),
+                            RawUringCmdFile {
+                                includes: std::mem::take(&mut includes),
+                                sites: std::mem::take(&mut uring_cmd_sites),
+                            },
+                        );
+                    }
                     return;
                 }
                 cursor.goto_parent();
@@ -2003,6 +2158,15 @@ impl CallGraph {
     /// and a reader locking syscall_sites before nodes can deadlock with it.
     pub(crate) fn raw_syscall_sites(&self) -> Vec<(String, Vec<RawSyscallSite>)> {
         self.syscall_sites
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect()
+    }
+
+    /// The raw URING_CMD submission sites with their files' includes, cloned
+    /// out of the map for the same lock-order reason as raw_syscall_sites.
+    pub(crate) fn raw_uring_cmd_files(&self) -> Vec<(String, RawUringCmdFile)> {
+        self.uring_cmd_files
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect()
