@@ -964,8 +964,13 @@ impl CallGraph {
 
         for func in &functions {
             let key = Self::qualified_key(path, &func.name);
+            // Key name_index by the bare name (last :: segment), not the
+            // full func.name: out-of-class C++ member definitions carry the
+            // qualified name (WorkerPool::scale_up_worker), but call sites
+            // and resolve_callee use the bare name (scale_up_worker).
+            let bare_name = func.name.rsplit("::").next().unwrap_or(&func.name);
             self.name_index
-                .entry(func.name.clone())
+                .entry(bare_name.to_string())
                 .or_default()
                 .push(key.clone());
             self.nodes.insert(key, func.clone());
@@ -4388,9 +4393,10 @@ void run_case(void) { probe(); }
 
     fn insert_test_node(graph: &CallGraph, file: &str, node: CallNode) {
         let key = CallGraph::qualified_key(file, &node.name);
+        let bare_name = node.name.rsplit("::").next().unwrap_or(&node.name);
         graph
             .name_index
-            .entry(node.name.clone())
+            .entry(bare_name.to_string())
             .or_default()
             .push(key.clone());
         graph.nodes.insert(key, node);
@@ -4431,6 +4437,30 @@ void run_case(void) { probe(); }
         let result2 = graph.resolve_callee("run", "src/main.rs", None);
         assert_eq!(result1, result2, "resolve_callee must be deterministic");
         assert_eq!(result1, "src/agents/mod.rs::run");
+    }
+
+    #[test]
+    fn test_resolve_callee_cpp_out_of_class_member_bare_name() {
+        let graph = CallGraph::new();
+
+        // Out-of-class C++ member definition: the extracted name is the
+        // qualified identifier, but call sites use the bare name.
+        insert_test_node(
+            &graph,
+            "src/worker/pool.cpp",
+            CallNode {
+                name: "WorkerPool::scale_up_worker".to_string(),
+                file_path: "src/worker/pool.cpp".to_string(),
+                line: 100,
+                calls: Vec::new(),
+                called_by: Vec::new(),
+                metrics: FunctionMetrics::default(),
+            },
+        );
+
+        // A call site using the bare name must resolve to the qualified key.
+        let result = graph.resolve_callee("scale_up_worker", "src/worker/pool.cpp", None);
+        assert_eq!(result, "src/worker/pool.cpp::WorkerPool::scale_up_worker");
     }
 
     #[test]
