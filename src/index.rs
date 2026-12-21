@@ -5663,6 +5663,33 @@ impl CodeIntelEngine {
             .unwrap_or_default()
     }
 
+    /// Which index filter keeps `rel_file` out of `repo_name`'s index, for a
+    /// file the definition map named. Names the compile_commands.json filter
+    /// when that filter dropped the file, --index-filter when the file sits
+    /// outside its scope, and a generic phrase when neither list records it.
+    fn dropped_file_filter_name(&self, repo_name: &str, repo_path: &Path, rel_file: &str) -> &'static str {
+        let abs = repo_path.join(rel_file);
+        let abs_canon = abs.canonicalize().unwrap_or_else(|_| abs.clone());
+        let cdb_dropped = self
+            .compile_commands_filtered_files
+            .get(repo_name)
+            .is_some_and(|files| {
+                files.iter().any(|f| {
+                    f == &abs
+                        || f.canonicalize()
+                            .map(|c| c == abs_canon)
+                            .unwrap_or(false)
+                })
+            });
+        if cdb_dropped {
+            return "the compile_commands.json filter";
+        }
+        if self.outside_index_filter(repo_name, repo_path, &abs) {
+            return "--index-filter";
+        }
+        "an index filter"
+    }
+
     /// Render a definition the definition map located in a file the index
     /// filters dropped. The map names only the file, so the file is re-parsed
     /// here for the definition's own line span. None when the file cannot be
@@ -9179,6 +9206,25 @@ impl CodeIntelEngine {
             && !is_indexed_symbol
             && call_graph.get_callers(function).is_empty()
         {
+            // The definition map is built from every walked file, so it can
+            // name a definition whose file an index filter dropped. Name that
+            // file instead of reporting the symbol as absent: "not found"
+            // reads as "does not exist", and the caller would grep for a
+            // function that is defined right there.
+            let repo_path = PathBuf::from(&repo);
+            if let Some(rel_file) = self
+                .definition_map_files(&repo_path, function)
+                .into_iter()
+                .next()
+            {
+                let reason = self.dropped_file_filter_name(&repo, &repo_path, &rel_file);
+                return Err(anyhow!(
+                    "Symbol '{}' is defined in `{}`, but that file is not indexed \
+                     (dropped by {}), so its callers cannot be listed. Reindex with \
+                     the file in scope to query its callers.",
+                    function, rel_file, reason
+                ));
+            }
             return Err(anyhow!(
                 "Symbol '{}' not found in repository '{}'.",
                 function,
@@ -14775,6 +14821,62 @@ similarity index 90%
         assert!(
             output.contains("__put_task_struct(void)"),
             "the re-parsed definition should be shown, got:\n{output}"
+        );
+    }
+
+    /// get_callers names the defining file when an index filter dropped it,
+    /// instead of reporting the symbol as not found: the definition map is
+    /// built from every walked file, so it still names the out-of-scope file,
+    /// but the call graph holds no nodes for it.
+    #[tokio::test]
+    async fn get_callers_names_the_file_an_index_filter_dropped() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(&repo.join("src/caller.c"), "void helper_fn(void) {}\n");
+        write_file(
+            &repo.join("kernel/fork.c"),
+            "void __put_task_struct(void) {\n\tint released = 0;\n\t(void)released;\n}\n",
+        );
+        let engine = CodeIntelEngine::with_options(
+            temp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                persist_enabled: true,
+                call_graph_enabled: true,
+                index_filter: vec!["src".to_string()],
+                ..EngineOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        engine.catch_up_on_definition_maps().await;
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let err = engine
+            .get_callers(
+                &repo_key,
+                "__put_task_struct",
+                false,
+                1,
+                None,
+                response_budget::ListWindow::new(0, 0),
+            )
+            .await
+            .expect_err("an out-of-scope definition has no callers to list");
+        let message = format!("{err}");
+        assert!(
+            message.contains("kernel/fork.c"),
+            "the error should name the defining file, got: {message}"
+        );
+        assert!(
+            message.contains("not indexed"),
+            "the error should say the file is not indexed, got: {message}"
+        );
+        assert!(
+            message.contains("--index-filter"),
+            "the error should name the filter that dropped the file, got: {message}"
         );
     }
 
