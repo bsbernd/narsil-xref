@@ -5532,6 +5532,36 @@ impl CodeIntelEngine {
             });
         }
 
+        // Backends can leave separate index entries for one symbol
+        // (merge_symbols folds only within a line window), so the list can
+        // hold one row twice or an Unknown-kind sighting of a name it also
+        // carries under a known kind. Collapse exact duplicate rows into
+        // the first and drop the Unknown-kind sighting; the surviving row
+        // keeps its own provenance note.
+        let known_names: HashSet<&str> = filtered
+            .iter()
+            .filter(|s| s.kind != SymbolKind::Unknown)
+            .map(|s| s.name.as_str())
+            .collect();
+        let mut seen_rows: HashSet<(&SymbolKind, &str, &str, usize, Option<&str>)> =
+            HashSet::new();
+        let filtered: Vec<&Symbol> = filtered
+            .iter()
+            .copied()
+            .filter(|s| {
+                if s.kind == SymbolKind::Unknown && known_names.contains(s.name.as_str()) {
+                    return false;
+                }
+                seen_rows.insert((
+                    &s.kind,
+                    s.name.as_str(),
+                    s.file_path.as_str(),
+                    s.start_line,
+                    s.signature.as_deref(),
+                ))
+            })
+            .collect();
+
         let total = filtered.len();
 
         // A file_pattern that matched nothing is indistinguishable from "this
@@ -16196,6 +16226,55 @@ similarity index 90%
             .unwrap();
 
         assert!(output.contains("## Type aliases\n"), "{output}");
+    }
+
+    /// One row per symbol: a second sighting of the same row collapses into
+    /// the first, and an Unknown-kind sighting drops when the name is
+    /// already listed under a known kind.
+    #[tokio::test]
+    async fn find_symbols_collapses_duplicate_rows() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        write_file(&repo.join("dedup.c"), "int dedup_fn(void) { return 0; }\n");
+        let engine = CodeIntelEngine::new(tmp.path().join("index"), vec![repo.clone()])
+            .await
+            .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let symbol = |name: &str, kind: SymbolKind, line: usize| Symbol {
+            name: name.to_string(),
+            kind,
+            file_path: "dedup.c".to_string(),
+            start_line: line,
+            end_line: line,
+            signature: None,
+            qualified_name: None,
+            doc_comment: None,
+            confirmed_by: SourceSet::TREE_SITTER,
+            line_conflicts: Vec::new(),
+        };
+        // The same row twice, an Unknown-kind sighting of the listed name,
+        // and an Unknown-kind symbol no known kind lists.
+        engine.symbols.insert(
+            repo_key.clone(),
+            vec![
+                symbol("dedup_fn", SymbolKind::Function, 1),
+                symbol("dedup_fn", SymbolKind::Function, 1),
+                symbol("dedup_fn", SymbolKind::Unknown, 1),
+                symbol("dedup_extra", SymbolKind::Unknown, 5),
+            ],
+        );
+
+        let output = engine
+            .find_symbols(&repo_key, None, Some("dedup"), None, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(output.matches("**dedup_fn**").count(), 1, "{}", output);
+        assert!(output.contains("## Functions\n"), "{}", output);
+        assert!(output.contains("**dedup_extra**"), "{}", output);
+        assert!(output.contains("Found 2 symbols"), "{}", output);
     }
 
     /// Regression: the superproject's compile_commands.json lists none of a
