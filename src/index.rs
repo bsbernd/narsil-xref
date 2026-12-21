@@ -6315,6 +6315,16 @@ impl CodeIntelEngine {
         let mut output = String::new();
         output.push_str(&format!("# Search Results for: `{}`\n\n", query));
         output.push_str(&format!("Found {} results\n\n", results.len()));
+        // A zero-result answer names a filter that dropped the files which
+        // would have matched, as find_symbols does, instead of reading as
+        // "the code is not there". A revision search reads trees through
+        // git, so no index filter applies to it.
+        if results.is_empty() && revision.is_none() {
+            for repo_name in &repos_to_search {
+                output.push_str(&self.compile_commands_filter_note(repo_name, glob.as_ref()));
+                output.push_str(&self.index_filter_note(repo_name, file_pattern.or(Some(query))));
+            }
+        }
         if used_fallback && !results.is_empty() {
             output.push_str(
                 "*No single line contained all terms; showing files that contain every term \
@@ -14044,6 +14054,51 @@ similarity index 90%
             1,
             "consecutive matches are one region: {out}"
         );
+    }
+
+    /// A search whose hits all lie outside the index_filter answers with
+    /// the filter named as the reason, not a bare zero.
+    #[tokio::test]
+    async fn search_code_names_index_filter_as_the_reason_for_zero() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        write_file(&repo.join("kept/xyz_kept.rs"), "pub fn xyz_kept() {}\n");
+        write_file(&repo.join("other/xyz_other.rs"), "pub fn xyz_other() {}\n");
+        let engine = CodeIntelEngine::with_options(
+            tmp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                index_filter: vec!["kept".to_string()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let missed = engine
+            .search_code(
+                Some(&repo_key),
+                "xyz_other",
+                Some("other/*"),
+                100,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(missed.contains("Found 0 results"), "{}", missed);
+        assert!(missed.contains("indexes only `kept`"), "{}", missed);
+        assert!(missed.contains("`other/*`"), "{}", missed);
+
+        let found = engine
+            .search_code(Some(&repo_key), "xyz_kept", None, 100, None, None, None)
+            .await
+            .unwrap();
+        assert!(found.contains("xyz_kept"), "{}", found);
+        assert!(!found.contains("indexes only"), "{}", found);
     }
 
     /// Regression: six results were the same location, one per index
