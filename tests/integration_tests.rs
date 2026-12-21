@@ -1228,7 +1228,7 @@ fn test_error_missing_required_param() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_object());
+    assert_eq!(response["result"]["isError"], json!(true));
 
     Ok(())
 }
@@ -1249,8 +1249,8 @@ fn test_error_nonexistent_repo() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("not found") || error_msg.contains("Repository"));
 
     Ok(())
@@ -1272,7 +1272,7 @@ fn test_error_nonexistent_file() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_object());
+    assert_eq!(response["result"]["isError"], json!(true));
 
     Ok(())
 }
@@ -2123,7 +2123,7 @@ fn test_get_excerpt_error_invalid_path() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_object());
+    assert_eq!(response["result"]["isError"], json!(true));
 
     Ok(())
 }
@@ -2149,8 +2149,8 @@ fn test_get_excerpt_error_missing_path() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("path"));
     assert!(error_msg.contains("lines"));
     assert!(!error_msg.contains("Failed to read file"));
@@ -2176,8 +2176,8 @@ fn test_get_excerpt_error_directory_path() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("directory"));
 
     Ok(())
@@ -2232,8 +2232,8 @@ fn test_get_excerpt_error_without_lines_or_range() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("lines"));
     assert!(error_msg.contains("start_line"));
 
@@ -2269,8 +2269,8 @@ fn test_get_file_error_missing_path() -> Result<()> {
 
     let response = server.call_tool("get_file", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_file"));
     assert!(error_msg.contains("path"));
 
@@ -2283,8 +2283,8 @@ fn test_get_dependencies_error_missing_path() -> Result<()> {
 
     let response = server.call_tool("get_dependencies", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_dependencies"));
     assert!(error_msg.contains("path"));
 
@@ -2297,8 +2297,8 @@ fn test_get_export_map_error_missing_path() -> Result<()> {
 
     let response = server.call_tool("get_export_map", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_export_map"));
     assert!(error_msg.contains("path"));
 
@@ -2311,8 +2311,8 @@ fn test_find_references_error_missing_symbol() -> Result<()> {
 
     let response = server.call_tool("find_references", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("find_references"));
     assert!(error_msg.contains("symbol"));
 
@@ -2325,8 +2325,8 @@ fn test_find_symbol_usages_error_missing_symbol() -> Result<()> {
 
     let response = server.call_tool("find_symbol_usages", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("find_symbol_usages"));
     assert!(error_msg.contains("symbol"));
 
@@ -2373,8 +2373,8 @@ fn test_search_code_error_missing_query() -> Result<()> {
 
     let response = server.call_tool("search_code", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("search_code"));
     assert!(error_msg.contains("query"));
 
@@ -2387,8 +2387,8 @@ fn test_semantic_search_error_missing_query() -> Result<()> {
 
     let response = server.call_tool("semantic_search", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("semantic_search"));
     assert!(error_msg.contains("query"));
 
@@ -2401,8 +2401,8 @@ fn test_hybrid_search_error_missing_query() -> Result<()> {
 
     let response = server.call_tool("hybrid_search", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("hybrid_search"));
     assert!(error_msg.contains("query"));
 
@@ -2647,8 +2647,8 @@ fn test_get_reaching_definitions_error_missing_path() -> Result<()> {
         json!({"repo": repo_name, "function": "calculate_total"}),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_reaching_definitions"));
     assert!(error_msg.contains("path"));
 
@@ -2664,8 +2664,8 @@ fn test_get_control_flow_error_missing_path() -> Result<()> {
         json!({"repo": repo_name, "function": "calculate_total"}),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_control_flow"));
     assert!(error_msg.contains("path"));
 
@@ -2681,8 +2681,8 @@ fn test_get_data_flow_error_missing_path() -> Result<()> {
         json!({"repo": repo_name, "function": "calculate_total"}),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_data_flow"));
     assert!(error_msg.contains("path"));
 
@@ -2695,8 +2695,8 @@ fn test_get_complexity_error_missing_function() -> Result<()> {
 
     let response = server.call_tool("get_complexity", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_complexity"));
     assert!(error_msg.contains("function"));
 
@@ -2712,8 +2712,8 @@ fn test_find_call_path_error_missing_from() -> Result<()> {
         json!({"repo": repo_name, "to": "calculate_total"}),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("find_call_path"));
     assert!(error_msg.contains("from"));
 
@@ -2729,8 +2729,8 @@ fn test_find_call_path_error_missing_to() -> Result<()> {
         json!({"repo": repo_name, "from": "calculate_total"}),
     )?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("find_call_path"));
     assert!(error_msg.contains("to"));
 
@@ -2743,8 +2743,8 @@ fn test_get_hover_info_error_missing_path() -> Result<()> {
 
     let response = server.call_tool("get_hover_info", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_hover_info"));
     assert!(error_msg.contains("path"));
 
@@ -2757,8 +2757,8 @@ fn test_get_type_info_error_missing_path() -> Result<()> {
 
     let response = server.call_tool("get_type_info", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("get_type_info"));
     assert!(error_msg.contains("path"));
 
@@ -2771,8 +2771,8 @@ fn test_go_to_definition_error_missing_path() -> Result<()> {
 
     let response = server.call_tool("go_to_definition", json!({"repo": repo_name}))?;
 
-    assert!(response["error"].is_object());
-    let error_msg = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(error_msg.contains("go_to_definition"));
     assert!(error_msg.contains("path"));
 
@@ -2817,8 +2817,9 @@ mod security_tests {
             )?;
 
             // Should return an error, not file contents
-            assert!(
-                response["error"].is_object(),
+            assert_eq!(
+                response["result"]["isError"],
+                json!(true),
                 "Path traversal should be blocked for: {}",
                 attempt
             );
@@ -2855,7 +2856,9 @@ mod security_tests {
         )?;
 
         // Should return an error
-        assert!(response["error"].is_object());
+        assert_eq!(response["result"]["isError"], json!(true));
+        let error_msg = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(error_msg.contains("Absolute paths not allowed"));
 
         Ok(())
     }

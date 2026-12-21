@@ -12511,6 +12511,29 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[test]
+    fn probe_glob_3824() {
+        let fp = compile_file_pattern("tools/testing/selftests/filesystems/**").unwrap();
+        eprintln!(
+            "direct file: {}",
+            fp.matches("tools/testing/selftests/filesystems/configfs_test.c")
+        );
+        eprintln!(
+            "deep file:   {}",
+            fp.matches("tools/testing/selftests/filesystems/btrfs/x/y.c")
+        );
+        eprintln!("dir itself:{}", fp.matches("tools/testing/selftests/filesystems"));
+        eprintln!("sibling:     {}", fp.matches("tools/testing/selftests/other/x.c"));
+        let mid = compile_file_pattern("tools/**/filesystems/*.c").unwrap();
+        eprintln!("mid ** deep: {}", mid.matches("tools/testing/selftests/filesystems/a.c"));
+        eprintln!("mid ** shallow: {}", mid.matches("tools/filesystems/a.c"));
+        let lead = compile_file_pattern("**/configfs_test.c").unwrap();
+        eprintln!("lead **:     {}", lead.matches("tools/testing/selftests/filesystems/configfs_test.c"));
+        let star = compile_file_pattern("tools/testing/selftests/filesystems/*").unwrap();
+        eprintln!("single * deep: {}", star.matches("tools/testing/selftests/filesystems/btrfs/x.c"));
+        panic!("probe done");
+    }
+
     fn write_file(path: &Path, content: &str) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
