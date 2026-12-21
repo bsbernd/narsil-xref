@@ -4664,6 +4664,22 @@ impl CodeIntelEngine {
                     }
                     .into());
                 };
+                // A cold first pass on a large repo exceeds the upstream
+                // timeout inside the request, so defer it and answer
+                // first-pass IndexBusy. Only a shared engine runs the
+                // deferred pass; defer_first_pass no-ops elsewhere, which
+                // would leave the repo unindexed while every retry is busy.
+                if !self.repos.contains_key(&repo_key) && self.shared_self.upgrade().is_some() {
+                    self.defer_first_pass(&repo_key);
+                    let (indexed_repos, total_repos) = self.indexing_progress();
+                    return Err(IndexBusy {
+                        first_pass: true,
+                        repo: repo_key,
+                        indexed_repos,
+                        total_repos,
+                    }
+                    .into());
+                }
                 self.rebuild_repo(&repo_key).await?;
                 if newly_registered {
                     Ok(format!("Registered and indexed repository: {}", repo_key))
@@ -13869,6 +13885,56 @@ similarity index 90%
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// A cold reindex on the daemon path used to run the first pass inline,
+    /// which on a large repo exceeds the upstream timeout. With the update
+    /// gate free it now answers first-pass IndexBusy instead, and the
+    /// deferred pass indexes the repo once reindex returns and drops its
+    /// leases. A warm reindex still rebuilds inline.
+    #[tokio::test]
+    async fn cold_reindex_on_a_shared_engine_defers_the_first_pass() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("adopted");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(&repo.join("main.c"), "int main(void) { return 0; }\n");
+        let engine = CodeIntelEngine::new(temp.path().join("index"), vec![])
+            .await
+            .unwrap()
+            .into_shared();
+        let key = canonical_repo_key(&repo).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = engine
+            .reindex(Some(&repo.to_string_lossy()))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<IndexBusy>()
+                .is_some_and(|busy| busy.first_pass && busy.repo == key),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "cold reindex took {:?}, looks like it indexed inline",
+            started.elapsed()
+        );
+        assert!(!engine.repos.contains_key(&key));
+
+        // The deferred pass waits for reindex to drop its leases, indexes the
+        // repo, and clears its marker when done.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !engine.repos.contains_key(&key) || !engine.deferred_first_passes.lock().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{key} still unindexed 10s after the deferred reindex"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let message = engine.reindex(Some(&repo.to_string_lossy())).await.unwrap();
+        assert!(message.contains("Re-indexed"), "{message}");
     }
 
     /// get_index_status printed "Complete" next to "20/21 repositories" while
