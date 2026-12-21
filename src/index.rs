@@ -10389,6 +10389,49 @@ impl CodeIntelEngine {
             }
         }
 
+        // Sources the compile_commands.json coverage filter dropped are absent
+        // from the file cache, so the scan above never sees their lines; a
+        // header-only answer would read as exhaustive. Grep the dropped files
+        // too and label their hits as not indexed.
+        let mut dropped_hits: std::collections::HashSet<(String, usize)> =
+            std::collections::HashSet::new();
+        if let Some(dropped) = self.compile_commands_filtered_files.get(&repo_name) {
+            let mut files: Vec<PathBuf> = dropped.iter().cloned().collect();
+            files.sort();
+            for abs in files {
+                let Ok(content) = std::fs::read_to_string(&abs) else {
+                    continue;
+                };
+                let rel_path = abs
+                    .strip_prefix(&repo_path)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| abs.to_string_lossy().to_string());
+                if exclude_tests && is_test_file(&rel_path) {
+                    continue;
+                }
+                for (line_num, line) in content.lines().enumerate() {
+                    let is_import = line.contains("import ")
+                        || line.contains("use ")
+                        || line.contains("from ")
+                        || line.contains("require(");
+                    if !include_imports && is_import {
+                        continue;
+                    }
+                    if line.contains(symbol_name)
+                        && crate::dfg::contains_word(line, symbol_name)
+                    {
+                        usages.push((
+                            rel_path.clone(),
+                            line_num + 1,
+                            "usage (file not indexed: dropped by the compile_commands.json filter)"
+                                .to_string(),
+                        ));
+                        dropped_hits.insert((rel_path.clone(), line_num + 1));
+                    }
+                }
+            }
+        }
+
         // Query all enabled semantic backends to cross-validate textual hits.
         // Neither source alone is trusted (grep over-reports, a cold backend
         // under-reports), so results are labelled, not replaced.
@@ -10441,7 +10484,9 @@ impl CodeIntelEngine {
 
             let mut rows: Vec<(String, usize, String)> = Vec::new();
             for (file, line, _) in &usages {
-                let label = if all_semantic_keys.contains(&(file.clone(), *line)) {
+                let label = if dropped_hits.contains(&(file.clone(), *line)) {
+                    "not indexed (dropped source)".to_string()
+                } else if all_semantic_keys.contains(&(file.clone(), *line)) {
                     "confirmed".to_string()
                 } else {
                     "syntactic-only".to_string()
@@ -10466,7 +10511,11 @@ impl CodeIntelEngine {
             } else {
                 let confirmed = rows.iter().filter(|r| r.2 == "confirmed").count();
                 let syntactic = rows.iter().filter(|r| r.2 == "syntactic-only").count();
-                let backend_only = rows.len() - confirmed - syntactic;
+                let not_indexed = rows
+                    .iter()
+                    .filter(|r| r.2 == "not indexed (dropped source)")
+                    .count();
+                let backend_only = rows.len() - confirmed - syntactic - not_indexed;
 
                 // Build a sorted, deduplicated list of active backend labels
                 let mut active: Vec<&str> = backends.keys().map(String::as_str).collect();
@@ -10481,8 +10530,9 @@ impl CodeIntelEngine {
                 output.push_str(&format!(
                     "*{} confirmed, {} syntactic-only (no backend confirmed — possible \
                      false match or unindexed TU), {} backend-only (backend found, \
-                     text search missed)*\n\n",
-                    confirmed, syntactic, backend_only
+                     text search missed), {} in sources the compile_commands.json \
+                     filter dropped (not indexed)*\n\n",
+                    confirmed, syntactic, backend_only, not_indexed
                 ));
                 output.push_str("| File | Line | Source |\n");
                 output.push_str("|------|------|--------|\n");
@@ -15698,6 +15748,70 @@ similarity index 90%
         for name in names {
             assert!(output.contains(name), "{name} lost its usage:\n{output}");
         }
+    }
+
+    #[tokio::test]
+    async fn find_symbol_usages_greps_compile_commands_dropped_sources() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        // 20 files, 5 listed = 25% coverage: the filter engages and drops
+        // the 15 unlisted sources.
+        let listed = ["a.c", "b.c", "c.c", "d.c", "e.c"];
+        let dropped = ["x.c", "y.c", "z.c", "w.c", "v.c", "u.c", "t.c", "s.c",
+                        "r.c", "q.c", "p.c", "o.c", "n.c", "m.c", "l.c"];
+        for name in listed.iter().chain(dropped.iter()) {
+            write_file(
+                &repo.join(name),
+                &format!("int {}(void) {{ return helper_target(); }}\n", name.replace('.', "_")),
+            );
+        }
+        // The dropped files use the symbol; a listed file defines it.
+        write_file(&repo.join("a.c"), "int helper_target(void) { return 42; }\n");
+        write_file(
+            &repo.join("x.c"),
+            "int x_c(void) { return helper_target(); }\n",
+        );
+        let entries: Vec<String> = listed
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"directory": "{}", "command": "cc -c {}", "file": "{}"}}"#,
+                    repo.display(),
+                    name,
+                    repo.join(name).canonicalize().unwrap().display()
+                )
+            })
+            .collect();
+        let cdb = repo.join("compile_commands.json");
+        write_file(&cdb, &format!("[{}]", entries.join(",")));
+
+        let engine = CodeIntelEngine::with_options(
+            tmp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                use_compile_commands: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let output = engine
+            .find_symbol_usages(&repo_key, "helper_target", true, None)
+            .await
+            .unwrap();
+
+        // The dropped file's usage must appear, labelled as not indexed.
+        assert!(
+            output.contains("x.c"),
+            "dropped file x.c usage missing:\n{output}"
+        );
+        assert!(
+            output.contains("not indexed"),
+            "dropped file hit not labelled:\n{output}"
+        );
     }
 
     #[tokio::test]
