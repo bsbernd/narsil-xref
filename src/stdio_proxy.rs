@@ -35,15 +35,24 @@ async fn exit_after_flush(code: i32) -> ! {
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 
 /// Upper bound on how long a reconnect keeps trying to reach a restarted
-/// server before giving up and letting the editor respawn us.
+/// server before the request is answered with an error; the next request
+/// tries again.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
 /// Backoff cap between rediscovery attempts during a reconnect.
 const RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(2);
 /// Per-line reconnect budget: a server that keeps rejecting one request
-/// terminates the proxy (editor respawns it) rather than looping forever.
+/// gets an error reply for that line rather than looping forever.
 const MAX_RECONNECTS: u32 = 5;
 /// How long one forwarded request may take before the client gets an error.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// JSON-RPC code for a request the proxy answered itself after an upstream
+/// timeout. Not -32001: that is the daemon's "index busy, retry" code.
+const JSONRPC_UPSTREAM_TIMEOUT: i32 = -32002;
+/// JSON-RPC code for a request the proxy could not forward: the upstream
+/// answered with an HTTP error or stayed unreachable past the reconnect
+/// budget.
+const JSONRPC_UPSTREAM_FAILED: i32 = -32003;
 
 /// State for one stdio↔SSE proxy session: the upstream endpoint, the captured
 /// `Mcp-Session-Id`, and the cached MCP handshake so a server restart can be
@@ -223,83 +232,116 @@ impl ProxySession {
     /// response body) or by a 404/503 from the upstream — the streamable
     /// handler returns 404 when it no longer knows our session id and 503
     /// while it is bound but not yet serving, both of which happen when the
-    /// server rebinds the same port on restart. Any other non-2xx terminates.
-    /// A timeout is answered with an error instead: the server is alive and
-    /// still working, and replaying the line would run the request twice.
-    pub(crate) async fn forward(&mut self, line: &str) -> Result<Forward> {
+    /// server rebinds the same port on restart. A timeout is answered with
+    /// an error instead: the server is alive and still working, and
+    /// replaying the line would run the request twice.
+    ///
+    /// Every other upstream failure is also answered in-band with a JSON-RPC
+    /// error reply. Returning Err here would end proxy_loop and close the
+    /// stdio pipe, which the client reports as "Transport closed" for this
+    /// call and every later one until it respawns the proxy.
+    pub(crate) async fn forward(&mut self, line: &str) -> Forward {
         let mut reconnects: u32 = 0;
         loop {
             let response = match self.post_once(line).await {
                 Ok(response) => response,
-                Err(e) if e.is_timeout() => return Ok(timeout_reply(line)),
+                Err(e) if e.is_timeout() => return timeout_reply(line),
                 Err(e) => {
-                    self.reconnect_or_bail(line, &mut reconnects, &format!("send failed: {e}"))
-                        .await?;
-                    continue;
+                    match self
+                        .reconnect_or_answer(line, &mut reconnects, &format!("send failed: {e}"))
+                        .await
+                    {
+                        Some(reply) => return reply,
+                        None => continue,
+                    }
                 }
             };
 
             let status = response.status();
             let code = status.as_u16();
             if code == 202 {
-                return Ok(Forward::Accepted);
+                return Forward::Accepted;
             }
             if code == 404 || code == 503 {
-                self.reconnect_or_bail(line, &mut reconnects, &format!("HTTP {code}"))
-                    .await?;
-                continue;
+                match self
+                    .reconnect_or_answer(line, &mut reconnects, &format!("HTTP {code}"))
+                    .await
+                {
+                    Some(reply) => return reply,
+                    None => continue,
+                }
             }
             if !status.is_success() {
-                return Err(anyhow!("upstream returned HTTP {}", code));
+                warn!("proxy: upstream answered HTTP {code}; answering the request in-band");
+                return error_reply(
+                    line,
+                    JSONRPC_UPSTREAM_FAILED,
+                    format!("narsil-xref server answered HTTP {code}"),
+                );
             }
 
             match response.bytes().await {
-                Ok(body) => return Ok(Forward::Body(body.to_vec())),
-                Err(e) if e.is_timeout() => return Ok(timeout_reply(line)),
+                Ok(body) => return Forward::Body(body.to_vec()),
+                Err(e) if e.is_timeout() => return timeout_reply(line),
                 Err(e) => {
-                    self.reconnect_or_bail(
-                        line,
-                        &mut reconnects,
-                        &format!("body read failed: {e}"),
-                    )
-                    .await?;
-                    continue;
+                    match self
+                        .reconnect_or_answer(
+                            line,
+                            &mut reconnects,
+                            &format!("body read failed: {e}"),
+                        )
+                        .await
+                    {
+                        Some(reply) => return reply,
+                        None => continue,
+                    }
                 }
             }
         }
     }
 
-    /// Run one reconnect cycle for the in-flight `line`, bailing once the
-    /// per-line reconnect budget ([`MAX_RECONNECTS`]) is spent.
-    async fn reconnect_or_bail(
+    /// Run one reconnect cycle for the in-flight `line`. Returns `None` when
+    /// the session was re-established and the line should be posted again,
+    /// or the error reply to send the client once the per-line reconnect
+    /// budget ([`MAX_RECONNECTS`]) is spent or no server answers within
+    /// [`RECONNECT_WINDOW`].
+    async fn reconnect_or_answer(
         &mut self,
         line: &str,
         attempts: &mut u32,
         reason: &str,
-    ) -> Result<()> {
+    ) -> Option<Forward> {
         *attempts += 1;
         if *attempts > MAX_RECONNECTS {
-            return Err(anyhow!(
-                "giving up after {} reconnect attempts (last reason: {})",
-                MAX_RECONNECTS,
-                reason
+            return Some(error_reply(
+                line,
+                JSONRPC_UPSTREAM_FAILED,
+                format!(
+                    "narsil-xref server kept rejecting the request ({reason}); \
+                     no answer after {MAX_RECONNECTS} reconnect attempts"
+                ),
             ));
         }
         warn!(
             "Proxy upstream {}; reconnecting (attempt {}/{})",
             reason, attempts, MAX_RECONNECTS
         );
-        self.reconnect(line)
-            .await
-            .context("reconnecting to SSE server")
+        match self.reconnect(line).await {
+            Ok(()) => None,
+            Err(e) => Some(error_reply(
+                line,
+                JSONRPC_UPSTREAM_FAILED,
+                format!("narsil-xref server unreachable: {e}"),
+            )),
+        }
     }
 
     /// Re-establish a session against the restarted (possibly moved) server.
     /// Rediscovers via the registry with bounded backoff, then replays the
     /// cached handshake — unless `in_flight` is itself the `initialize`
     /// request, whose replay by the caller re-establishes the session anyway.
-    /// Errors once [`RECONNECT_WINDOW`] is exhausted so the caller exits and
-    /// the editor respawns us.
+    /// Errors once [`RECONNECT_WINDOW`] is exhausted; the caller then answers
+    /// the in-flight request with an error reply.
     async fn reconnect(&mut self, in_flight: &str) -> Result<()> {
         let start = Instant::now();
         let mut backoff = Duration::from_millis(100);
@@ -389,9 +431,10 @@ impl ProxySession {
     }
 }
 
-/// Run the proxy loop against `base_url` until stdin closes, the upstream
-/// returns an unrecoverable error, or a shutdown signal arrives. `repos` is
-/// the set this process serves, used to rediscover the server if it restarts.
+/// Run the proxy loop against `base_url` until stdin closes or a shutdown
+/// signal arrives; upstream failures are answered in-band and do not end
+/// the loop. `repos` is the set this process serves, used to rediscover the
+/// server if it restarts.
 pub async fn run_stdio_proxy_with_shutdown(base_url: &str, repos: &[PathBuf]) -> Result<()> {
     let mut session = ProxySession::new(base_url, repos)?;
 
@@ -444,13 +487,8 @@ fn method_of(line: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// JSON-RPC error answering `line` after [`UPSTREAM_TIMEOUT`]; a notification
-/// gets no answer.
-fn timeout_reply(line: &str) -> Forward {
-    warn!(
-        "proxy: upstream did not answer within {:?}",
-        UPSTREAM_TIMEOUT
-    );
+/// JSON-RPC error answering `line`; a notification gets no answer.
+fn error_reply(line: &str, code: i32, message: String) -> Forward {
     let id = serde_json::from_str::<Value>(line)
         .ok()
         .and_then(|request| request.get("id").cloned());
@@ -461,16 +499,29 @@ fn timeout_reply(line: &str) -> Forward {
         "jsonrpc": "2.0",
         "id": id,
         "error": {
-            // Not -32001: that is the daemon's "index busy, retry" code.
-            "code": -32002,
-            "message": format!(
-                "narsil-xref server did not answer within {}s; the request may \
-                 still be running there",
-                UPSTREAM_TIMEOUT.as_secs()
-            ),
+            "code": code,
+            "message": message,
         },
     });
     Forward::Body(reply.to_string().into_bytes())
+}
+
+/// JSON-RPC error answering `line` after [`UPSTREAM_TIMEOUT`]; a notification
+/// gets no answer.
+fn timeout_reply(line: &str) -> Forward {
+    warn!(
+        "proxy: upstream did not answer within {:?}",
+        UPSTREAM_TIMEOUT
+    );
+    error_reply(
+        line,
+        JSONRPC_UPSTREAM_TIMEOUT,
+        format!(
+            "narsil-xref server did not answer within {}s; the request may \
+             still be running there",
+            UPSTREAM_TIMEOUT.as_secs()
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -548,7 +599,7 @@ async fn proxy_loop(session: &mut ProxySession) -> Result<()> {
         // if this very request is the one that hits a restarted server.
         session.observe_handshake(trimmed);
 
-        match session.forward(trimmed).await? {
+        match session.forward(trimmed).await {
             Forward::Accepted => {
                 debug!("proxy ← 202 Accepted (notification)");
                 notify_tools_changed(session, &mut stdout, trimmed).await?;
@@ -640,5 +691,109 @@ mod tests {
             None
         );
         assert_eq!(ProxySession::dot_repo_for_cwd(&repos, None), None);
+    }
+
+    /// A listener that answers every POST with the given status and body,
+    /// then closes the connection. Serves until the test binary exits.
+    fn spawn_status_server(status: u16, body: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let response = format!(
+                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// error_reply echoes the request id and carries the given code and
+    /// message; a notification line gets no answer.
+    #[test]
+    fn error_reply_answers_the_request_id() {
+        let Forward::Body(body) = error_reply(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#,
+            JSONRPC_UPSTREAM_FAILED,
+            "boom".to_string(),
+        ) else {
+            panic!("a request must get an error reply");
+        };
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], JSONRPC_UPSTREAM_FAILED);
+        assert_eq!(reply["error"]["message"], "boom");
+        assert!(matches!(
+            error_reply(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                JSONRPC_UPSTREAM_FAILED,
+                "boom".to_string()
+            ),
+            Forward::Accepted
+        ));
+    }
+
+    /// A mock upstream answers every POST with HTTP 500. forward() returns
+    /// an in-band JSON-RPC error reply carrying the request id and the
+    /// upstream status.
+    #[tokio::test]
+    async fn forward_answers_an_upstream_http_error_in_band() {
+        let url = spawn_status_server(500, "{}");
+        let mut session = ProxySession::new(&url, &[]).unwrap();
+        let line = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_repos","arguments":{}}}"#;
+
+        let Forward::Body(body) = session.forward(line).await else {
+            panic!("an upstream HTTP error must get an error reply");
+        };
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], JSONRPC_UPSTREAM_FAILED);
+        assert!(
+            reply["error"]["message"].as_str().unwrap().contains("500"),
+            "the reply names the upstream status: {reply}"
+        );
+    }
+
+    /// A mock upstream answers with 200 and a JSON-RPC result. forward()
+    /// returns the response body unchanged.
+    #[tokio::test]
+    async fn forward_passes_a_successful_response_through() {
+        let url = spawn_status_server(200, r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#);
+        let mut session = ProxySession::new(&url, &[]).unwrap();
+        let line = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_repos","arguments":{}}}"#;
+
+        let Forward::Body(body) = session.forward(line).await else {
+            panic!("a successful response must be forwarded");
+        };
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["ok"], true);
+    }
+
+    /// With the reconnect budget already spent, reconnect_or_answer()
+    /// returns the error reply for the in-flight request. The budget check
+    /// runs before any network I/O, so no server is needed.
+    #[tokio::test]
+    async fn exhausted_reconnect_budget_answers_the_request_in_band() {
+        let url = spawn_status_server(200, "{}");
+        let mut session = ProxySession::new(&url, &[]).unwrap();
+        let line = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call"}"#;
+        let mut attempts = MAX_RECONNECTS;
+
+        let Some(Forward::Body(body)) = session
+            .reconnect_or_answer(line, &mut attempts, "HTTP 404")
+            .await
+        else {
+            panic!("an exhausted reconnect budget must answer the client");
+        };
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["id"], 9);
+        assert_eq!(reply["error"]["code"], JSONRPC_UPSTREAM_FAILED);
     }
 }

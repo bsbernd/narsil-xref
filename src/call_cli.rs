@@ -160,7 +160,7 @@ fn reply_json(body: &[u8]) -> Result<Value> {
 }
 
 async fn send(session: &mut ProxySession, request: Value) -> Result<Option<Value>> {
-    match session.forward(&request.to_string()).await? {
+    match session.forward(&request.to_string()).await {
         Forward::Body(body) => Ok(Some(reply_json(&body)?)),
         Forward::Accepted => Ok(None),
     }
