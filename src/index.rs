@@ -8042,6 +8042,7 @@ impl CodeIntelEngine {
 
         let diff = git_repo.commit_diff(commit, base, path, context_lines, function_context)?;
         let files = split_diff_by_file(&diff);
+        let preamble = diff_preamble(&diff);
 
         let mut output = String::new();
         match base {
@@ -8050,6 +8051,16 @@ impl CodeIntelEngine {
         }
         if let Some(p) = path {
             output.push_str(&format!("**File**: `{}`\n\n", p));
+        }
+        // The commit header and message sit ahead of the first file header;
+        // emit them here so a pathspec that matched no file still shows what
+        // the commit was. A plain `git diff` (base=Some) has no preamble.
+        if !preamble.is_empty() {
+            output.push_str(preamble);
+            if !preamble.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push('\n');
         }
         output.push_str(&format!("**Files changed**: {}\n\n", files.len()));
         for file in &files {
@@ -12149,8 +12160,9 @@ struct DiffFile<'a> {
     text: &'a str,
 }
 
-/// Split a `git show` patch into per-file sections, in git's order. Text before
-/// the first header rides along with the first section rather than being lost.
+/// Split a `git show` patch into per-file sections, in git's order. Every
+/// section starts at its own header; the text before the first header is
+/// [`diff_preamble`]'s.
 fn split_diff_by_file(diff: &str) -> Vec<DiffFile<'_>> {
     let mut headers: Vec<usize> = Vec::new();
     let mut offset = 0;
@@ -12169,10 +12181,26 @@ fn split_diff_by_file(diff: &str) -> Vec<DiffFile<'_>> {
             let header_line = diff[*header_start..end].lines().next().unwrap_or("");
             DiffFile {
                 path: diff_header_path(header_line),
-                text: &diff[if idx == 0 { 0 } else { *header_start }..end],
+                text: &diff[*header_start..end],
             }
         })
         .collect()
+}
+
+/// The text of a `git show` patch before the first per-file header: the
+/// commit header and message that `--format=` prints. Empty when the patch
+/// starts at its first header (a plain `git diff`); the whole text when no
+/// header exists (a pathspec that matched no file prints only the header
+/// and message).
+fn diff_preamble(diff: &str) -> &str {
+    let mut offset = 0;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
+            return &diff[..offset];
+        }
+        offset += line.len();
+    }
+    diff
 }
 
 /// The path named by a `diff --git a/x b/x` or `diff --cc x` header line.
@@ -13295,6 +13323,87 @@ similarity index 90%
             .unwrap();
         assert!(capped.len() < diff.len(), "max_bytes did not shrink");
         assert!(capped.contains("## Files not shown"));
+    }
+
+    /// A pathspec that matches no file still answers with the commit
+    /// message; a matching path shows the message exactly once.
+    #[tokio::test]
+    async fn a_commit_diff_keeps_the_message_when_the_path_matches_nothing() {
+        fn run_git(dir: &Path, args: &[&str]) {
+            let out = std::process::Command::new("git")
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        }
+
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        write_file(&repo.join("msg_a.txt"), "zero\n");
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-q", "-m", "base"]);
+        write_file(&repo.join("msg_a.txt"), "one\n");
+        run_git(
+            &repo,
+            &[
+                "commit",
+                "-qa",
+                "-m",
+                "keep the widget paused\n\nThe body says why.",
+            ],
+        );
+
+        let engine = CodeIntelEngine::with_options(
+            temp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                git_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let repo_arg = repo.to_str().unwrap();
+
+        let missed = engine
+            .get_commit_diff(
+                repo_arg,
+                "HEAD",
+                None,
+                Some("no/such/file.txt"),
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            missed.contains("**Files changed**: 0"),
+            "diff was: {}",
+            missed
+        );
+        assert!(missed.contains("keep the widget paused"), "{}", missed);
+        assert!(missed.contains("The body says why"), "{}", missed);
+
+        let matched = engine
+            .get_commit_diff(repo_arg, "HEAD", None, Some("msg_a.txt"), None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            matched.matches("keep the widget paused").count(),
+            1,
+            "{}",
+            matched
+        );
     }
 
     /// `base` turns get_commit_diff into the combined diff from `base` to
