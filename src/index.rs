@@ -5645,6 +5645,77 @@ impl CodeIntelEngine {
         Ok(output)
     }
 
+    /// Repo-relative files the persisted definition map names for `name`.
+    /// Empty when the repo has no map (no --persist, or no --index-filter, so
+    /// no build was started). The map is built from every file the walker
+    /// listed, so it still names files the index filters dropped, which the
+    /// symbol tables and the file cache never saw.
+    fn definition_map_files(&self, repo_path: &Path, name: &str) -> Vec<String> {
+        let Some(store) = self.index_store.as_ref() else {
+            return Vec::new();
+        };
+        if store.definition_stats(repo_path).is_none() {
+            return Vec::new();
+        }
+        store
+            .definitions_of(repo_path, &[name.to_string()])
+            .map(|hits| hits.into_iter().map(|hit| hit.file).collect())
+            .unwrap_or_default()
+    }
+
+    /// Render a definition the definition map located in a file the index
+    /// filters dropped. The map names only the file, so the file is re-parsed
+    /// here for the definition's own line span. None when the file cannot be
+    /// read or parsed, or no longer defines the name.
+    fn render_definition_map_definition(
+        &self,
+        repo_path: &Path,
+        symbol_name: &str,
+        rel_file: &str,
+        context_lines: usize,
+    ) -> Option<String> {
+        let file_path = validate_path(repo_path, rel_file).ok()?;
+        let content = std::fs::read_to_string(&file_path).ok()?;
+        let parsed = self.parser.parse_file(&file_path, &content).ok()?;
+        let symbol = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == symbol_name)?;
+        let lines: Vec<&str> = content.lines().collect();
+        let end = (symbol.end_line + context_lines).min(lines.len());
+        let start = symbol
+            .start_line
+            .saturating_sub(context_lines + 1)
+            .min(end);
+
+        let mut output = String::new();
+        output.push_str(&format!("# {}\n\n", symbol_name));
+        output.push_str(&format!("**File**: `{}`\n", rel_file));
+        output.push_str(&format!(
+            "**Lines**: {}-{}\n",
+            symbol.start_line, symbol.end_line
+        ));
+        output.push_str(
+            "**Provenance**: located via the definition map; the file is not in the \
+             index (dropped by --index-filter or the compile_commands.json filter), \
+             so the symbol tables missed it\n\n",
+        );
+        output.push_str("```");
+        output.push_str(get_language_id(rel_file));
+        output.push('\n');
+        for (offset, line) in lines[start..end].iter().enumerate() {
+            let line_num = start + offset + 1;
+            let marker = if line_num >= symbol.start_line && line_num <= symbol.end_line {
+                "→"
+            } else {
+                " "
+            };
+            output.push_str(&format!("{} {:4} │ {}\n", marker, line_num, line));
+        }
+        output.push_str("```\n");
+        Some(output)
+    }
+
     /// Render a symbol located by a live workspace/symbol query. Mirrors
     /// `render_gtags_definition`: the LSP response gives only a point (the
     /// name token), not an AST end line, so a bounded window after it is
@@ -5796,6 +5867,20 @@ impl CodeIntelEngine {
                                 }
                             }
                         }
+                    }
+                }
+                // The definition map is built from every file the walker
+                // listed, so it still names a file the index filters dropped,
+                // which the symbol tables above never saw. Re-parse the named
+                // file for the definition's own line span.
+                for rel_file in self.definition_map_files(&repo_path, symbol_name) {
+                    if let Some(rendered) = self.render_definition_map_definition(
+                        &repo_path,
+                        symbol_name,
+                        &rel_file,
+                        context_lines,
+                    ) {
+                        return Ok(rendered);
                     }
                 }
                 // Still nothing: offer near-miss candidates rather than a bare error,
@@ -12511,29 +12596,6 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    #[test]
-    fn probe_glob_3824() {
-        let fp = compile_file_pattern("tools/testing/selftests/filesystems/**").unwrap();
-        eprintln!(
-            "direct file: {}",
-            fp.matches("tools/testing/selftests/filesystems/configfs_test.c")
-        );
-        eprintln!(
-            "deep file:   {}",
-            fp.matches("tools/testing/selftests/filesystems/btrfs/x/y.c")
-        );
-        eprintln!("dir itself:{}", fp.matches("tools/testing/selftests/filesystems"));
-        eprintln!("sibling:     {}", fp.matches("tools/testing/selftests/other/x.c"));
-        let mid = compile_file_pattern("tools/**/filesystems/*.c").unwrap();
-        eprintln!("mid ** deep: {}", mid.matches("tools/testing/selftests/filesystems/a.c"));
-        eprintln!("mid ** shallow: {}", mid.matches("tools/filesystems/a.c"));
-        let lead = compile_file_pattern("**/configfs_test.c").unwrap();
-        eprintln!("lead **:     {}", lead.matches("tools/testing/selftests/filesystems/configfs_test.c"));
-        let star = compile_file_pattern("tools/testing/selftests/filesystems/*").unwrap();
-        eprintln!("single * deep: {}", star.matches("tools/testing/selftests/filesystems/btrfs/x.c"));
-        panic!("probe done");
-    }
-
     fn write_file(path: &Path, content: &str) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -14657,6 +14719,63 @@ similarity index 90%
             "a batch with an in-scope file leaves the repo open to queries"
         );
         drop(batch);
+    }
+
+    /// get_symbol_definition answers for a symbol whose defining file sits
+    /// outside --index-filter: the symbol tables hold only indexed files, but
+    /// the definition map is built from every walked file and names the
+    /// out-of-scope file, which is then re-parsed for the line span.
+    #[tokio::test]
+    async fn get_symbol_definition_falls_back_to_the_definition_map() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(&repo.join("src/caller.c"), "void helper_fn(void) {}\n");
+        write_file(
+            &repo.join("kernel/fork.c"),
+            "void __put_task_struct(void) {\n\tint released = 0;\n\t(void)released;\n}\n",
+        );
+        let engine = CodeIntelEngine::with_options(
+            temp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                persist_enabled: true,
+                index_filter: vec!["src".to_string()],
+                ..EngineOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        engine.catch_up_on_definition_maps().await;
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        // The out-of-scope file contributes no symbols to the index.
+        let output = engine
+            .find_symbols(&repo_key, None, Some("__put_task_struct"), None, None, 100)
+            .await
+            .unwrap();
+        assert!(
+            output.contains("Found 0 symbols"),
+            "kernel/fork.c should be outside the index, got:\n{output}"
+        );
+
+        let output = engine
+            .get_symbol_definition(&repo_key, "__put_task_struct", 3)
+            .await
+            .unwrap();
+        assert!(
+            output.contains("kernel/fork.c"),
+            "definition map fallback should name the out-of-scope file, got:\n{output}"
+        );
+        assert!(
+            output.contains("definition map"),
+            "the answer should say the definition map located it, got:\n{output}"
+        );
+        assert!(
+            output.contains("__put_task_struct(void)"),
+            "the re-parsed definition should be shown, got:\n{output}"
+        );
     }
 
     /// A repo named by a query is stamped, which is what keeps one in active
