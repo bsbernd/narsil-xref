@@ -6019,6 +6019,17 @@ impl CodeIntelEngine {
 
         // A pattern the regex crate rejects has to say so: silently matching
         // nothing reads as "the code is not there".
+        // Text mode unescapes grep-style backslash escapes (\\( → (, \\[ → [,
+        // etc.) so a caller can paste a grep pattern and get literal matches.
+        let query_owned;
+        let query = match mode {
+            Some("regex") => query,
+            Some("text") | None => {
+                query_owned = unescape_grep_pattern(query);
+                &query_owned
+            }
+            Some(_other) => query,
+        };
         let pattern = match mode {
             Some("regex") => Some(regex::Regex::new(query).map_err(|e| {
                 anyhow!(
@@ -11599,6 +11610,28 @@ fn expand_braces(pattern: &str) -> std::result::Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Unescape grep-style backslash escapes in a text-mode search query so a
+/// caller can paste a grep pattern and get literal matches: `\\(` becomes
+/// `(`, `\\)` becomes `)`, `\\[` becomes `[`, etc. A backslash before any
+/// other character is left alone.
+fn unescape_grep_pattern(query: &str) -> String {
+    let mut result = String::with_capacity(query.len());
+    let mut chars = query.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some(&next) if "()[]{}.*+?^$|\\".contains(next) => {
+                    result.push(chars.next().unwrap());
+                }
+                _ => result.push(c),
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
 /// The `file_pattern` glob of a find_symbols or search_code call. A bare file
 /// name, also one brace alternative, matches at any depth.
 fn compile_file_pattern(pattern: &str) -> Result<FilePattern> {
@@ -16005,6 +16038,17 @@ similarity index 90%
         assert!(fp.matches("README.md"));
         assert!(fp.matches("deploy/values.yml"));
         assert!(!fp.matches("src/main.go"));
+    }
+
+    #[test]
+    fn unescape_grep_pattern_strips_backslash_before_metacharacters() {
+        assert_eq!(unescape_grep_pattern(r"unlocked_ioctl\(file"), "unlocked_ioctl(file");
+        assert_eq!(unescape_grep_pattern(r"SYSCALL_DEFINE3\(ioctl\)"), "SYSCALL_DEFINE3(ioctl)");
+        assert_eq!(unescape_grep_pattern(r"foo\[bar\]"), "foo[bar]");
+        assert_eq!(unescape_grep_pattern(r"a\\b"), "a\\b");
+        // A backslash before a non-metacharacter is left alone.
+        assert_eq!(unescape_grep_pattern(r"foo\dbar"), r"foo\dbar");
+        assert_eq!(unescape_grep_pattern("plain"), "plain");
     }
 
     #[test]
