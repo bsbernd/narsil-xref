@@ -3801,18 +3801,23 @@ impl CodeIntelEngine {
 
         // Build call graph if enabled
         if self.options.call_graph_enabled && !trees_for_callgraph.is_empty() {
-            if let Some(call_graph) = self.call_graphs.get(&repo_name) {
-                let call_graph_start = std::time::Instant::now();
-                if let Err(e) = call_graph.build_from_files(&trees_for_callgraph) {
-                    warn!("Failed to build call graph for {}: {}", repo_name, e);
-                } else {
-                    info!(
-                        "Built call graph for {} with {} files in {:?}",
-                        repo_name,
-                        trees_for_callgraph.len(),
-                        call_graph_start.elapsed()
-                    );
-                }
+            // A repo registered after startup has no call_graphs entry yet;
+            // create it here so the graph is built on first index, not only
+            // after a manual reindex.
+            let call_graph = self
+                .call_graphs
+                .entry(repo_name.clone())
+                .or_insert_with(CallGraph::new);
+            let call_graph_start = std::time::Instant::now();
+            if let Err(e) = call_graph.build_from_files(&trees_for_callgraph) {
+                warn!("Failed to build call graph for {}: {}", repo_name, e);
+            } else {
+                info!(
+                    "Built call graph for {} with {} files in {:?}",
+                    repo_name,
+                    trees_for_callgraph.len(),
+                    call_graph_start.elapsed()
+                );
             }
         }
 
