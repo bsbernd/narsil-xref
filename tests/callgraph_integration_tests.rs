@@ -669,14 +669,17 @@ static int later_function(int value)
     let files = vec![("sample.c".to_string(), code.to_string(), tree)];
     call_graph.build_from_files(&files).unwrap();
 
-    assert!(
-        call_graph.get_callees("damaged").is_empty(),
-        "the parser cannot identify the damaged function body"
-    );
+    // The split-if body is recovered from the ERROR region: the function
+    // node and the calls its body makes are back in the graph.
+    let damaged_callees = call_graph.get_callees("damaged");
+    assert_eq!(damaged_callees.len(), 2, "got: {damaged_callees:?}");
+    assert!(damaged_callees.iter().any(|e| e.target == "record"));
+    assert!(damaged_callees.iter().any(|e| e.target == "external"));
 
     let callees = call_graph.get_callees("caller");
     assert_eq!(callees.len(), 1);
-    assert_eq!(callees[0].target, "damaged");
+    // The recovered node lets the caller's edge resolve to it.
+    assert_eq!(callees[0].target, "sample.c::damaged");
     let callers = call_graph.get_callers("damaged");
     assert_eq!(callers.len(), 1);
     assert_eq!(callers[0].target, "sample.c::caller");

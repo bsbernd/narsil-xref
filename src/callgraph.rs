@@ -462,6 +462,264 @@ fn degraded_region_for(node: Node, source: &[u8]) -> Option<DegradedRegion> {
     })
 }
 
+/// A function definition tree-sitter folded into an `ERROR` node, recovered
+/// from the region text: the name from the first credible signature and the
+/// byte span of its body. Both walk passes re-derive this from the node, so
+/// the synthesised node and its call scope always agree.
+struct LostFunction {
+    name: String,
+    /// 1-based line of the signature.
+    line: usize,
+    /// Lines from the opening brace to its match, for the node's metrics.
+    loc: usize,
+    /// Absolute byte offsets: just past the opening brace to the matching
+    /// close.
+    body_start: usize,
+    body_end: usize,
+}
+
+/// Words that precede a parenthesised group and a brace without naming a
+/// function. A signature candidate capturing one is a control statement.
+fn is_not_a_function_name(name: &str) -> bool {
+    let bare = name.rsplit("::").next().unwrap_or(name);
+    matches!(
+        bare,
+        "if" | "for" | "while" | "switch" | "return" | "sizeof" | "catch" | "do" | "else"
+            | "case" | "typeof" | "alignof" | "decltype" | "static_assert" | "new" | "delete"
+            | "throw" | "defined"
+    )
+}
+
+/// A function signature — name, parameter list, opening brace — with the
+/// name in capture group 1.
+fn lost_signature_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*\([^;{}]*\)\s*\{")
+            .expect("static regex is valid")
+    })
+}
+
+/// Byte offset of the brace matching the one at `open` in `text`, or None
+/// when the braces never balance. Only the first branch of each
+/// `#if`/`#else`/`#endif` conditional is counted: the branches open and
+/// close different constructs (an `if` whose `{` sits in one branch and
+/// whose `}` follows `#endif`), so counting every branch never balances.
+/// Comments, literals and directive lines are skipped.
+fn match_lost_body(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut cond = 0usize;
+    let mut skip_from: Option<usize> = None;
+    let mut i = open;
+    let mut line_start = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if line_start && b == b'#' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            let word_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let word = &text[word_start..j];
+            loop {
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                let continued = j < bytes.len() && j > word_start && bytes[j - 1] == b'\\';
+                if !continued {
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            line_start = true;
+            match word {
+                "if" | "ifdef" | "ifndef" => cond += 1,
+                "else" | "elif" => {
+                    if skip_from.is_none() && cond > 0 {
+                        skip_from = Some(cond);
+                    }
+                }
+                "endif" => {
+                    cond = cond.saturating_sub(1);
+                    if skip_from.is_some_and(|from| cond < from) {
+                        skip_from = None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'\n' => {
+                line_start = true;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                line_start = i > 0 && bytes[i - 1] == b'\n';
+            }
+            b'"' | b'\'' => {
+                let quote = b;
+                let separator = quote == b'\'' && i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                i += 1;
+                if !separator {
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                line_start = false;
+            }
+            b'{' => {
+                if skip_from.is_none() {
+                    depth += 1;
+                }
+                line_start = false;
+                i += 1;
+            }
+            b'}' => {
+                if skip_from.is_none() {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                line_start = false;
+                i += 1;
+            }
+            _ => {
+                line_start = false;
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Recover the function definition an `ERROR` node swallowed, or None when
+/// the region holds no credible signature. Conservative on purpose: a wrong
+/// guess fabricates nodes and edges, a missed region only keeps today's
+/// degraded-region note.
+fn lost_function_at(node: Node, source: &[u8]) -> Option<LostFunction> {
+    // A region nested inside a parsed function loses no definition: the
+    // enclosing function node already carries its calls.
+    let mut ancestor = node.parent();
+    while let Some(parent) = ancestor {
+        if matches!(
+            parent.kind(),
+            "function_definition" | "function_item" | "method_definition" | "template_declaration"
+        ) {
+            return None;
+        }
+        ancestor = parent.parent();
+    }
+    let text = node.utf8_text(source).ok()?;
+    let base = node.start_byte();
+    for cap in lost_signature_regex().captures_iter(text) {
+        let whole = cap.get(0)?;
+        let head = &text[..whole.start()];
+        // The lost definition's signature sits at the region start; a
+        // candidate deep in the region is a recovered fragment.
+        if head.matches('\n').count() > 40 {
+            break;
+        }
+        // A candidate on a directive line is macro text, not a definition.
+        let line_start = head.rfind('\n').map_or(0, |pos| pos + 1);
+        if text[line_start..whole.start()].trim_start().starts_with('#') {
+            continue;
+        }
+        let name_cap = cap.get(1)?;
+        let name = name_cap.as_str();
+        if is_not_a_function_name(name) {
+            continue;
+        }
+        // A real parameter list has balanced parens. The regex allows any
+        // non-brace bytes between the parens, so without this check a match
+        // can start in a comment or a macro invocation and swallow a
+        // neighbouring declaration up to its body brace.
+        let Some(open_rel) = text[name_cap.end()..whole.end()].find('(') else {
+            continue;
+        };
+        let open_paren = name_cap.end() + open_rel;
+        let Some(close_paren) = text[..whole.end()].rfind(')') else {
+            continue;
+        };
+        if close_paren <= open_paren {
+            continue;
+        }
+        let mut paren_depth = 0i32;
+        let mut balanced = true;
+        for &b in &text.as_bytes()[open_paren + 1..close_paren] {
+            match b {
+                b'(' => paren_depth += 1,
+                b')' => {
+                    paren_depth -= 1;
+                    if paren_depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !balanced || paren_depth != 0 {
+            continue;
+        }
+        // A recovered child definition of the same name already enters the
+        // graph as a real node; synthesising it would only duplicate it.
+        let mut cursor = node.walk();
+        let recovered = node.children(&mut cursor).any(|child| {
+            child.kind() == "function_definition"
+                && extract_function_name(child, source).as_deref() == Some(name)
+        });
+        if recovered {
+            continue;
+        }
+        let open = whole.end() - 1;
+        let close = match_lost_body(text, open).or_else(|| {
+            // Braces never balanced: bound the body at the next recovered
+            // definition rather than leaving the region unrecovered.
+            let mut cursor = node.walk();
+            let next = node
+                .children(&mut cursor)
+                .filter(|child| child.kind() == "function_definition")
+                .map(|child| child.start_byte() - base)
+                .find(|&start| start > open);
+            next
+        })?;
+        return Some(LostFunction {
+            name: name.to_string(),
+            line: node.start_position().row + 1 + head.matches('\n').count(),
+            loc: text[open..close].matches('\n').count() + 1,
+            body_start: base + open + 1,
+            body_end: base + close,
+        });
+    }
+    None
+}
+
 impl CallGraph {
     pub fn new() -> Self {
         Self {
@@ -1014,6 +1272,24 @@ impl CallGraph {
                 if let Some(region) = degraded_region_for(node, source) {
                     degraded.push(region);
                 }
+                // Recover the swallowed definition so queries see the
+                // function and its calls. The degraded marking above stays,
+                // so answers still flag the region as recovered from
+                // unparseable text. The call walk re-derives the same span
+                // from this node to scope the body's calls to it.
+                if let Some(lost) = lost_function_at(node, source) {
+                    functions.push(CallNode {
+                        name: lost.name,
+                        file_path: path.to_string(),
+                        line: lost.line,
+                        calls: Vec::new(),
+                        called_by: Vec::new(),
+                        metrics: FunctionMetrics {
+                            loc: lost.loc,
+                            ..Default::default()
+                        },
+                    });
+                }
             }
             if cursor.goto_first_child() {
                 depth += 1;
@@ -1253,6 +1529,10 @@ impl CallGraph {
         // top-level calls after a function body get charged to that function.
         let mut scope_stack: Vec<(usize, Option<String>)> = Vec::new();
         let mut depth: usize = 0;
+        // Bodies recovered from ERROR regions: (start, end, caller key) in
+        // absolute bytes. A call no parsed function encloses attributes to
+        // the synthesised function when its bytes fall inside a span.
+        let mut lost_scopes: Vec<(usize, usize, String)> = Vec::new();
         // Includes and submission sites are buffered and stored together when
         // the file walk ends: the join reads the includes beside the sites,
         // and a file with no submission stores nothing.
@@ -1261,6 +1541,15 @@ impl CallGraph {
         loop {
             let node = cursor.node();
             let kind = node.kind();
+
+            if kind == "ERROR" {
+                if let Some(lost) = lost_function_at(node, source) {
+                    let key = Self::qualified_key(path, &lost.name);
+                    if self.nodes.contains_key(&key) {
+                        lost_scopes.push((lost.body_start, lost.body_end, key));
+                    }
+                }
+            }
 
             // Capture #include <...> paths for the URING_CMD join; the node
             // text keeps the angle brackets the handler table keys omit.
@@ -1334,7 +1623,18 @@ impl CallGraph {
                 "call_expression" | "call" | "method_call_expression" | "invocation_expression"
             ) && !names_function
             {
-                if let Some(ref caller_key) = current_function {
+                // A call no parsed function encloses may still lie inside a
+                // body recovered from an ERROR region: attribute it to the
+                // synthesised function when its bytes fall in the span.
+                let caller = current_function.as_ref().or_else(|| {
+                    lost_scopes
+                        .iter()
+                        .find(|(start, end, _)| {
+                            node.start_byte() >= *start && node.end_byte() <= *end
+                        })
+                        .map(|(_, _, key)| key)
+                });
+                if let Some(caller_key) = caller {
                     if let Some(edge) = self.extract_call_edge(node, source, path) {
                         // Resolve callee with scope hint for disambiguation
                         let callee_key =
@@ -2715,6 +3015,49 @@ mod tests {
         assert!(callees[0].target.ends_with("xyz_setup"));
         assert!(graph.get_callers("xyz_init").is_empty());
         assert_eq!(graph.get_callees("xyz_lock").len(), 2);
+    }
+
+    #[test]
+    fn if_split_body_is_recovered_with_its_calls() {
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        // An `if` whose opening brace sits in the `#if` branch and whose
+        // body and close follow `#endif`: tree-sitter folds the whole
+        // function into one ERROR node.
+        let content = "int lost_fn(int error)\n{\n\tint out;\n\n#if defined(A)\n\tconst char *str = describe(error);\n\tif ((str == 0 && error != 0) || error > 0) {\n#else\n\tif (error <= -1000 || error > 0) {\n#endif\n\t\tlog_msg(\"bad %i\", error);\n\t\terror = -1;\n\t}\n\n\tout = error;\n\treturn send_msg(out);\n}\n\nint next_fn(void)\n{\n\treturn lost_fn(0);\n}\n";
+        let tree = parser
+            .parse_to_tree(std::path::Path::new("split.c"), content)
+            .unwrap();
+        graph
+            .build_from_files(&[("split.c".to_string(), content.to_string(), tree)])
+            .unwrap();
+
+        // The swallowed definition is back, with the calls its body makes.
+        assert!(graph.find_function("lost_fn").is_some());
+        let callees = graph.get_callees("lost_fn");
+        for expected in ["describe", "log_msg", "send_msg"] {
+            assert!(
+                callees.iter().any(|e| e.target.ends_with(expected)),
+                "missing callee {expected} in {callees:?}"
+            );
+        }
+        // A caller outside the region resolves against the recovered node.
+        let callers = graph.get_callers("lost_fn");
+        assert!(
+            callers.iter().any(|e| e.target.ends_with("next_fn")),
+            "missing caller in {callers:?}"
+        );
+        // The degraded marking stays: the region was recovered from text.
+        assert!(graph.degraded_summary().is_some());
+    }
+
+    #[test]
+    fn lost_signature_keywords_are_not_functions() {
+        for word in ["if", "for", "while", "switch", "return", "sizeof", "catch"] {
+            assert!(is_not_a_function_name(word), "{word}");
+        }
+        assert!(!is_not_a_function_name("fuse_send_reply_iov_nofree"));
+        assert!(!is_not_a_function_name("WorkerPool::execute"));
     }
 
     #[test]
