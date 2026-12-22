@@ -5140,6 +5140,15 @@ impl CodeIntelEngine {
         })
     }
 
+    /// "Come back later" for a query that names no repo while any registered
+    /// repo still lacks a finished first pass, naming one such repo. Without
+    /// this the query answers from the finished repos only, silently partial.
+    pub(crate) fn any_first_pass_busy(&self) -> Option<IndexBusy> {
+        self.repos_being_indexed()
+            .iter()
+            .find_map(|key| self.first_pass_busy(key))
+    }
+
     /// Helper to create a helpful error message for missing/invalid repo parameter
     fn repo_not_found_error(&self, repo: &str) -> anyhow::Error {
         if let Some(busy) = self.first_pass_busy(repo) {
