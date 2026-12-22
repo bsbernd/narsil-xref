@@ -224,6 +224,10 @@ impl GtagsManager {
                         repo_path,
                         String::from_utf8_lossy(&out.stderr).trim()
                     );
+                    // Partial files pass the exists() checks as a database;
+                    // remove them so the next ensure_database rebuilds.
+                    let _ = std::fs::remove_dir_all(&db_dir);
+                    return false;
                 }
                 gtags_file_path(repo_path).exists()
             }
@@ -560,6 +564,32 @@ mod tests {
         assert!(
             second.is_some(),
             "second acquisition must eventually succeed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_build_leaves_no_database_files() {
+        if !gtags_binary_present() {
+            return;
+        }
+        let repo = TempDir::new().unwrap();
+        let repo_path = repo.path().to_path_buf();
+        std::fs::write(repo_path.join("a.c"), "int a;\n").unwrap();
+        let unreadable = repo_path.join("b.c");
+        std::fs::write(&unreadable, "int b;\n").unwrap();
+        // Mode 000: gtags cannot read the file and exits non-zero.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let manager = GtagsManager::new(vec![]);
+        let ok = manager.build_fresh(&repo_path).await;
+        let _ = std::fs::remove_dir_all(gtags_db_dir(&repo_path));
+        assert!(!ok, "a failed build must return false");
+        assert!(
+            !gtags_file_path(&repo_path).exists(),
+            "a failed build must leave no database files"
         );
     }
 }
