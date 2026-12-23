@@ -63,6 +63,7 @@ pub enum CallType {
     Closure,      // let f = foo; f()
     Async,        // foo().await
     Spawn,        // spawn(foo)
+    FunctionPointer, // address of the function taken, e.g. passed as callback or assigned to a pointer
     Unknown,
 }
 
@@ -1679,6 +1680,22 @@ impl CallGraph {
                 }
             }
 
+            // Without this edge a function reached only through a pointer,
+            // e.g. a callback passed by name, has no caller.
+            if kind == "identifier" {
+                let caller = current_function.as_ref().or_else(|| {
+                    lost_scopes
+                        .iter()
+                        .find(|(start, end, _)| {
+                            node.start_byte() >= *start && node.end_byte() <= *end
+                        })
+                        .map(|(_, _, key)| key)
+                });
+                if let Some(caller_key) = caller {
+                    self.record_address_taken_edge(node, source, path, caller_key);
+                }
+            }
+
             // A hand-written SQE opcode assignment instead of the liburing
             // helper: without this check the join misses those submissions.
             if kind == "assignment_expression" && Self::is_uring_cmd_opcode_assignment(node, source)
@@ -1947,6 +1964,76 @@ impl CallGraph {
             confirmed_by: SourceSet::TREE_SITTER,
             line_conflicts: Vec::new(),
         })
+    }
+
+    /// Record an edge from `caller_key` to the function whose address the
+    /// identifier at `node` takes in value position; without the edge a
+    /// callback reached only through a pointer has no caller.
+    fn record_address_taken_edge(&self, node: Node, source: &[u8], path: &str, caller_key: &str) {
+        let Some(parent) = node.parent() else {
+            return;
+        };
+        // The callee of a call is a direct edge, not an address taken.
+        if matches!(
+            parent.kind(),
+            "call_expression" | "call" | "method_call_expression" | "invocation_expression"
+        ) && parent.child_by_field_name("function") == Some(node)
+        {
+            return;
+        }
+        // Value positions only: a declaration or a parameter is not an address
+        // taken. pointer_expression is `&name`, initializer_pair a designated
+        // initializer `.field = name`.
+        const VALUE_PARENTS: &[&str] = &[
+            "argument_list",
+            "init_declarator",
+            "assignment_expression",
+            "binary_expression",
+            "unary_expression",
+            "pointer_expression",
+            "return_statement",
+            "parenthesized_expression",
+            "initializer_list",
+            "initializer_pair",
+            "conditional_expression",
+            "cast_expression",
+        ];
+        if !VALUE_PARENTS.contains(&parent.kind()) {
+            return;
+        }
+        let Ok(name) = node.utf8_text(source) else {
+            return;
+        };
+        // Only a name with a definition in the repo resolves to an edge.
+        if !self.name_index.contains_key(name) {
+            return;
+        }
+        let callee_key = self.resolve_callee(name, path, None);
+        // resolve_callee returns the bare name unchanged when no definition
+        // matches; such a name must not become an edge target.
+        if callee_key == name {
+            return;
+        }
+        let edge = CallEdge {
+            target: callee_key.clone(),
+            file_path: path.to_string(),
+            line: node.start_position().row + 1,
+            column: node.start_position().column + 1,
+            call_type: CallType::FunctionPointer,
+            scope_hint: None,
+            confirmed_by: SourceSet::TREE_SITTER,
+            line_conflicts: Vec::new(),
+        };
+        if let Some(mut caller_node) = self.nodes.get_mut(caller_key) {
+            caller_node.calls.push(edge.clone());
+        }
+        if let Some(mut callee_node) = self.nodes.get_mut(callee_key.as_str()) {
+            callee_node.called_by.push(CallEdge {
+                target: caller_key.to_string(),
+                scope_hint: None,
+                ..edge
+            });
+        }
     }
 
     /// The callee named at a call node: its bare name, the call form, and the
@@ -3015,6 +3102,79 @@ mod tests {
         assert!(callees[0].target.ends_with("xyz_setup"));
         assert!(graph.get_callers("xyz_init").is_empty());
         assert_eq!(graph.get_callees("xyz_lock").len(), 2);
+    }
+
+    /// Build a CallGraph from one C source file for the extraction tests.
+    fn graph_from_c_source(file_name: &str, content: &str) -> CallGraph {
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        let tree = parser
+            .parse_to_tree(std::path::Path::new(file_name), content)
+            .unwrap();
+        graph
+            .build_from_files(&[(file_name.to_string(), content.to_string(), tree)])
+            .unwrap();
+        graph
+    }
+
+    #[test]
+    fn callback_passed_by_name_gets_a_function_pointer_edge() {
+        // ublk_drv.c registers ublk_ch_release_work_fn through
+        // INIT_DELAYED_WORK(&ub->exit_work, ublk_ch_release_work_fn); no
+        // direct call exists, so the registrant must show up as a caller.
+        let content = "struct ublk_ch { int exit_work; };\n\
+                       void ublk_ch_release_work_fn(void) {}\n\
+                       void ublk_ch_init(struct ublk_ch *ub)\n\
+                       {\n\
+                       \tINIT_DELAYED_WORK(&ub->exit_work, ublk_ch_release_work_fn);\n\
+                       }\n";
+        let graph = graph_from_c_source("ublk_drv.c", content);
+
+        let callers = graph.get_callers("ublk_ch_release_work_fn");
+        assert_eq!(callers.len(), 1, "callers: {callers:?}");
+        assert!(callers[0].target.ends_with("ublk_ch_init"));
+        assert_eq!(callers[0].call_type, CallType::FunctionPointer);
+    }
+
+    #[test]
+    fn variable_argument_gets_no_function_pointer_edge() {
+        let content = "void ublk_ch_release_work_fn(void) {}\n\
+                       void takes_int(int value) {}\n\
+                       void ublk_ch_init(void) { int work = 0; takes_int(work); }\n";
+        let graph = graph_from_c_source("ublk_drv.c", content);
+
+        assert!(graph.get_callers("ublk_ch_release_work_fn").is_empty());
+        let callees = graph.get_callees("ublk_ch_init");
+        assert!(
+            callees
+                .iter()
+                .all(|edge| edge.call_type != CallType::FunctionPointer),
+            "callees: {callees:?}"
+        );
+    }
+
+    #[test]
+    fn direct_call_keeps_call_type_direct() {
+        let content = "void callback(void) {}\n\
+                       void registrant(void) { callback(); }\n";
+        let graph = graph_from_c_source("direct.c", content);
+
+        // Exactly one edge: the callee identifier is not also recorded as an
+        // address taken.
+        let callers = graph.get_callers("callback");
+        assert_eq!(callers.len(), 1, "callers: {callers:?}");
+        assert_eq!(callers[0].call_type, CallType::Direct);
+    }
+
+    #[test]
+    fn declaration_and_parameter_get_no_function_pointer_edge() {
+        let content = "void callback(void);\n\
+                       void callback(void) {}\n\
+                       void takes_cb(void (*callback)(void)) {}\n";
+        let graph = graph_from_c_source("decl.c", content);
+
+        assert!(graph.get_callers("callback").is_empty());
+        assert!(graph.get_callees("takes_cb").is_empty());
     }
 
     #[test]

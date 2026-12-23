@@ -55,7 +55,7 @@ export interface CodeGraph {
 export type ViewType = 'call' | 'import' | 'symbol' | 'hybrid' | 'flow';
 export type NodeKind = 'function' | 'class' | 'struct' | 'file' | 'reference' | 'entry' | 'block';
 export type EdgeType = 'call' | 'import' | 'reference' | 'flow';
-export type CallType = 'direct' | 'method' | 'static' | 'closure' | 'async' | 'spawn' | 'unknown';
+export type CallType = 'direct' | 'method' | 'static' | 'closure' | 'async' | 'spawn' | 'function_pointer' | 'unknown';
 
 // API Request/Response types
 export interface GraphRequest {

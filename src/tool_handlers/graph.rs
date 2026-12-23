@@ -731,6 +731,7 @@ fn call_type_string(ct: &CallType) -> String {
         CallType::Closure => "closure",
         CallType::Async => "async",
         CallType::Spawn => "spawn",
+        CallType::FunctionPointer => "function_pointer",
         CallType::Unknown => "unknown",
     }
     .to_string()
