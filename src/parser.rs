@@ -167,6 +167,7 @@ impl LanguageParser {
                       ]) @function.def
                     (struct_specifier name: (type_identifier) @struct.name body: (field_declaration_list)) @struct.def
                     (enum_specifier name: (type_identifier) @enum.name body: (enumerator_list)) @enum.def
+                    (enumerator name: (identifier) @const.name) @const.def
                     (type_definition
                       declarator: [
                         (type_identifier) @type.name
@@ -215,6 +216,7 @@ impl LanguageParser {
                     (class_specifier name: (type_identifier) @class.name body: (field_declaration_list)) @class.def
                     (struct_specifier name: (type_identifier) @struct.name body: (field_declaration_list)) @struct.def
                     (enum_specifier name: (type_identifier) @enum.name body: (enumerator_list)) @enum.def
+                    (enumerator name: (identifier) @const.name) @const.def
                     (namespace_definition name: (namespace_identifier) @namespace.name) @namespace.def
                     (preproc_def name: (identifier) @macro.name) @macro.def
                     (preproc_function_def name: (identifier) @macro.name) @macro.def
@@ -1597,6 +1599,64 @@ void use_phase(enum phase p);         /* enum type reference in a parameter */
 
         let names: Vec<_> = parsed.symbols.iter().map(|s| &s.name).collect();
         assert!(names.contains(&&"holder".to_string()), "found: {:?}", names);
+    }
+
+    /// A C file with a named enum holding a plain constant and a constant
+    /// with a value assignment, plus an anonymous enum with both forms. Each
+    /// constant is extracted as a Constant symbol whose span is the
+    /// enumerator's own line. The C++ query carries the same capture, so a
+    /// C++ enum is parsed too: a bad pattern only logs a warning at runtime.
+    #[test]
+    fn test_parse_c_enum_constants() {
+        let parser = LanguageParser::new().unwrap();
+        let content = r#"
+enum nisd_dev_status {
+	NISD_DEV_STATUS_STARTUP,
+	NISD_DEV_STATUS_STARTUP_MWC_MCIB_UPDATE_DONE = 7,
+};
+
+enum {
+	ANON_PLAIN,
+	ANON_ASSIGNED = 3,
+};
+"#;
+        let parsed = parser.parse_file(Path::new("widget.c"), content).unwrap();
+
+        let constant = |name: &str| {
+            parsed
+                .symbols
+                .iter()
+                .find(|s| s.name == name && s.kind == SymbolKind::Constant)
+                .unwrap_or_else(|| panic!("missing Constant symbol {name}: {:?}", parsed.symbols))
+        };
+
+        let plain = constant("NISD_DEV_STATUS_STARTUP");
+        assert_eq!((plain.start_line, plain.end_line), (3, 3));
+
+        let assigned = constant("NISD_DEV_STATUS_STARTUP_MWC_MCIB_UPDATE_DONE");
+        assert_eq!((assigned.start_line, assigned.end_line), (4, 4));
+
+        let anon_plain = constant("ANON_PLAIN");
+        assert_eq!((anon_plain.start_line, anon_plain.end_line), (8, 8));
+
+        let anon_assigned = constant("ANON_ASSIGNED");
+        assert_eq!((anon_assigned.start_line, anon_assigned.end_line), (9, 9));
+
+        let cpp = parser
+            .parse_file(
+                Path::new("widget.cpp"),
+                "enum class Color { RED, GREEN = 2 };\n",
+            )
+            .unwrap();
+        for name in ["RED", "GREEN"] {
+            assert!(
+                cpp.symbols
+                    .iter()
+                    .any(|s| s.name == name && s.kind == SymbolKind::Constant),
+                "missing C++ Constant symbol {name}: {:?}",
+                cpp.symbols
+            );
+        }
     }
 
     #[test]

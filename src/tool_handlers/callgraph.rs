@@ -53,6 +53,18 @@ impl ToolHandler for GetCallersHandler {
         let max_depth = args.get_u64_or("max_depth", 5) as usize;
         let exclude_tests = args.get_bool("exclude_tests");
         let window = super::list_window(&args, DEFAULT_LIST_LIMIT as u64);
+        if args.get_bool_or("cross_repo", false) {
+            return engine
+                .get_callers_cross_repo(
+                    repo,
+                    function,
+                    transitive,
+                    max_depth,
+                    exclude_tests,
+                    window,
+                )
+                .await;
+        }
         engine
             .get_callers(repo, function, transitive, max_depth, exclude_tests, window)
             .await
@@ -75,6 +87,18 @@ impl ToolHandler for GetCalleesHandler {
         let max_depth = args.get_u64_or("max_depth", 5) as usize;
         let exclude_tests = args.get_bool("exclude_tests");
         let window = super::list_window(&args, DEFAULT_LIST_LIMIT as u64);
+        if args.get_bool_or("cross_repo", false) {
+            return engine
+                .get_callees_cross_repo(
+                    repo,
+                    function,
+                    transitive,
+                    max_depth,
+                    exclude_tests,
+                    window,
+                )
+                .await;
+        }
         engine
             .get_callees(repo, function, transitive, max_depth, exclude_tests, window)
             .await
@@ -94,6 +118,12 @@ impl ToolHandler for FindCallPathHandler {
         let repo = args.get_str("repo").unwrap_or("");
         let from = super::require_arg(&args, "from", "find_call_path")?;
         let to = super::require_arg(&args, "to", "find_call_path")?;
+        if args.get_bool_or("cross_repo", false) {
+            let to_repo = args.get_str("to_repo").unwrap_or(repo);
+            return engine
+                .find_call_path_cross_repo(repo, from, to_repo, to)
+                .await;
+        }
         engine.find_call_path(repo, from, to).await
     }
 }

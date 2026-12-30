@@ -63,7 +63,257 @@ pub enum CallType {
     Closure,      // let f = foo; f()
     Async,        // foo().await
     Spawn,        // spawn(foo)
+    FunctionPointer, // address of the function taken, e.g. passed as callback or assigned to a pointer
     Unknown,
+}
+
+/// A resolved definition of a function somewhere in the workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolLocation {
+    /// Repo key into CodeIntelEngine.call_graphs (and .repos).
+    pub repo: String,
+    /// qualified_key within that repo's CallGraph (`file::bare_name`).
+    pub key: String,
+    /// File holding the definition (denormalised to avoid a re-lookup on output).
+    pub file_path: String,
+    /// Definition line.
+    pub line: usize,
+}
+
+/// One call edge whose caller and callee live in different userspace repos:
+/// exactly the edges `resolve_callee` drops today at `0 => bare_name`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossRepoEdge {
+    /// Caller, in `from.repo`.
+    pub from: SymbolLocation,
+    /// Callee, in `to.repo` (`to.repo != from.repo`).
+    pub to: SymbolLocation,
+    /// Call-site file in the caller's repo.
+    pub call_file: String,
+    /// Call-site line in the caller's repo.
+    pub call_line: usize,
+    /// Direct call or through a reference/closure.
+    pub call_type: CallType,
+    /// Backends that confirmed the call site.
+    pub confirmed_by: SourceSet,
+    /// Confirmer line disagreements, carried from CallEdge.
+    pub line_conflicts: Vec<SourceLine>,
+    /// How the name was bound.
+    pub resolved_by: ResolutionKind,
+}
+
+/// How a bare external name was bound to a definition in another repo.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub enum ResolutionKind {
+    Unique,        // exactly one external def before dependency filtering. High confidence.
+    ManifestOrder, // multiple external defs; picked by manifest dependency order. Medium.
+    UringCmd,      // IORING_OP_URING_CMD submission; bound by UAPI header, not by name.
+}
+
+/// A bare external name bound to a definition: the location plus how it was bound.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedTarget {
+    /// The definition the name was bound to.
+    pub loc: SymbolLocation,
+    /// How the name was bound.
+    pub kind: ResolutionKind,
+}
+
+/// Role of a repo in the workspace. Governs federation treatment.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoRole {
+    Userspace, // participates in bare-name cross-repo linking
+    Kernel,    // excluded from bare-name federation; reached only via SyscallBoundary
+}
+
+/// What the boundary policy permits for a call edge between two repo roles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoundaryVerdict {
+    Allow,       // userspace<->userspace or intra-repo: ordinary edge
+    SyscallOnly, // userspace->kernel: permitted only as a SyscallEdge, never bare-name
+    Forbidden,   // kernel->userspace: no such static edge exists; drop and count
+}
+
+/// The boundary verdict for a call edge from one repo role to another.
+pub fn classify_edge(from: RepoRole, to: RepoRole) -> BoundaryVerdict {
+    use RepoRole::*;
+    match (from, to) {
+        (Userspace, Userspace) | (Kernel, Kernel) => BoundaryVerdict::Allow,
+        (Userspace, Kernel) => BoundaryVerdict::SyscallOnly,
+        (Kernel, Userspace) => BoundaryVerdict::Forbidden,
+    }
+}
+
+/// A userspace site that traps into the kernel via syscall(2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyscallEdge {
+    /// Enclosing userspace function holding the trap call.
+    pub from: SymbolLocation,
+    /// Syscall name stripped from the constant (e.g. "io_uring_enter").
+    pub syscall: String,
+    /// The __NR_*/SYS_* identifier as written at the call site.
+    pub number_symbol: String,
+    /// Kernel entry node; None only when no kernel repo is indexed.
+    pub to: Option<SymbolLocation>,
+    /// Call-site file in the caller's repo.
+    pub call_file: String,
+    /// Call-site line in the caller's repo.
+    pub call_line: usize,
+}
+
+/// The userspace<->kernel ABI boundary, keyed by kernel repo then syscall name.
+#[derive(Default)]
+pub struct SyscallBoundary {
+    /// Kernel repo key -> (syscall name -> kernel entry node). Kept per repo
+    /// so a worktree cannot shadow the main repo's entries.
+    pub entries: HashMap<String, HashMap<String, SymbolLocation>>,
+    /// Caller endpoint id -> syscall sites at that caller.
+    pub sites: DashMap<String, Vec<SyscallEdge>>,
+    /// Kernel endpoint id -> sites trapping into it, for get_callers_workspace.
+    pub callers: DashMap<String, Vec<SyscallEdge>>,
+}
+
+/// A trap-wrapper call site as the call walk collected it, before the
+/// boundary join. Both name fields are None when the trap number was not a
+/// __NR_*/SYS_* identifier (a variable, macro or cast); that site counts
+/// toward DropCounts.trap_number_not_literal, not a SyscallEdge.
+#[derive(Debug, Clone)]
+pub(crate) struct RawSyscallSite {
+    /// Qualified key of the enclosing function.
+    pub caller_key: String,
+    /// Syscall name stripped from the constant; None when not a literal.
+    pub syscall: Option<String>,
+    /// The __NR_*/SYS_* identifier as written; None when not a literal.
+    pub number_symbol: Option<String>,
+    /// Call-site line, 1-based.
+    pub call_line: usize,
+}
+
+/// An IORING_OP_URING_CMD submission site as the call walk collected it,
+/// before the workspace join. The handler is not resolved here: the file's
+/// includes name it, and the walk captures those in the same pass.
+#[derive(Debug, Clone)]
+pub(crate) struct RawUringCmdSite {
+    /// Qualified key of the enclosing function.
+    pub caller_key: String,
+    /// Submission-site line, 1-based.
+    pub call_line: usize,
+}
+
+/// One file's URING_CMD submission sites plus the #include paths the walk
+/// captured beside them; the join matches the includes against the
+/// handler table, so a user-configured header works without re-walking.
+#[derive(Debug, Clone)]
+pub(crate) struct RawUringCmdFile {
+    /// Header paths as written in #include, without the delimiters.
+    pub includes: Vec<String>,
+    /// Submission sites in this file.
+    pub sites: Vec<RawUringCmdSite>,
+}
+
+/// Definitions and call edges that cross repo boundaries in one workspace.
+#[derive(Default)]
+pub struct WorkspaceCallGraph {
+    /// Bare name -> every definition across USERSPACE repos. Pub so the
+    /// workspace build in index.rs fills it directly.
+    pub defs: DashMap<String, Vec<SymbolLocation>>,
+    /// Caller endpoint "repo\0key" -> forward edges.
+    pub outbound: DashMap<String, Vec<CrossRepoEdge>>,
+    /// Callee endpoint "repo\0key" -> reverse edges.
+    pub inbound: DashMap<String, Vec<CrossRepoEdge>>,
+    /// Repo key -> repos its calls may link into (links_to), in declared order.
+    pub dep_order: HashMap<String, Vec<String>>,
+    /// Repo key -> role; role_of defaults an absent repo to Userspace.
+    pub roles: HashMap<String, RepoRole>,
+    /// Edges the build suppressed rather than linked, so a drop is counted.
+    pub dropped: DropCounts,
+}
+
+/// Edge counts the workspace build suppressed instead of linking, so a
+/// dropped edge shows in the counts rather than passing silently.
+#[derive(Debug, Clone, Default)]
+pub struct DropCounts {
+    /// Forbidden kernel->userspace edges, dropped.
+    pub kernel_to_user: usize,
+    /// Userspace->kernel attempts by bare name; only the syscall gateway crosses.
+    pub syscall_only: usize,
+    /// Userspace names with definitions only in repos the caller's links_to
+    /// does not list.
+    pub not_listed: usize,
+    /// Trap-wrapper calls whose number is not a __NR_*/SYS_* literal.
+    pub trap_number_not_literal: usize,
+    /// URING_CMD submission sites whose header row names a handler no kernel
+    /// repo defines, or defines more than once; counted once per site per
+    /// handler name.
+    pub uring_cmd_handler_unresolved: usize,
+}
+
+impl WorkspaceCallGraph {
+    /// The repo's role; a repo absent from `roles` is Userspace.
+    pub fn role_of(&self, repo: &str) -> RepoRole {
+        self.roles.get(repo).copied().unwrap_or(RepoRole::Userspace)
+    }
+
+    /// Without candidate restriction, callers can link repos their links_to
+    /// excludes. A repo with no dep_order entry links nowhere. Without
+    /// declared order, several external definitions remain unresolved.
+    pub fn resolve_external(&self, from_repo: &str, bare: &str) -> Option<ResolvedTarget> {
+        let definitions = self.defs.get(bare)?;
+        let candidates: Vec<&SymbolLocation> = definitions
+            .iter()
+            .filter(|definition| definition.repo != from_repo)
+            .collect();
+        match candidates.len() {
+            0 => None,
+            1 => {
+                let definition = candidates[0];
+                match self.dep_order.get(from_repo) {
+                    Some(deps) if deps.contains(&definition.repo) => Some(ResolvedTarget {
+                        loc: definition.clone(),
+                        kind: ResolutionKind::Unique,
+                    }),
+                    _ => None,
+                }
+            }
+            _ => {
+                let deps = self.dep_order.get(from_repo)?;
+                for dep in deps {
+                    if let Some(definition) =
+                        candidates.iter().find(|definition| &definition.repo == dep)
+                    {
+                        return Some(ResolvedTarget {
+                            loc: (*definition).clone(),
+                            kind: ResolutionKind::ManifestOrder,
+                        });
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Record one linked cross-repo edge in both directions.
+    pub fn record_cross_repo(&self, from: &SymbolLocation, to: &ResolvedTarget, edge: &CallEdge) {
+        let cross_repo_edge = CrossRepoEdge {
+            from: from.clone(),
+            to: to.loc.clone(),
+            call_file: edge.file_path.clone(),
+            call_line: edge.line,
+            call_type: edge.call_type.clone(),
+            confirmed_by: edge.confirmed_by,
+            line_conflicts: edge.line_conflicts.clone(),
+            resolved_by: to.kind,
+        };
+        self.outbound
+            .entry(endpoint_id(&from.repo, &from.key))
+            .or_default()
+            .push(cross_repo_edge.clone());
+        self.inbound
+            .entry(endpoint_id(&to.loc.repo, &to.loc.key))
+            .or_default()
+            .push(cross_repo_edge);
+    }
 }
 
 /// Function complexity metrics
@@ -104,6 +354,14 @@ pub struct CallGraph {
     name_index: DashMap<String, Vec<String>>,
     /// File -> unparsed regions that look like function bodies (see `DegradedRegion`)
     degraded: DashMap<String, Vec<DegradedRegion>>,
+    /// Call file -> raw trap-wrapper call sites the call walk collected;
+    /// read by the engine's syscall-site detection, dropped per file in
+    /// remove_file_edges like the degraded regions.
+    syscall_sites: DashMap<String, Vec<RawSyscallSite>>,
+    /// Call file -> URING_CMD submission sites and the file's includes, read
+    /// by the engine's workspace join, dropped per file in remove_file_edges
+    /// like the syscall sites.
+    uring_cmd_files: DashMap<String, RawUringCmdFile>,
 }
 
 impl Default for CallGraph {
@@ -138,6 +396,40 @@ fn string_vec_map_heap_bytes(map: &DashMap<String, Vec<String>>) -> usize {
         .sum()
 }
 
+/// Heap behind a `DashMap<String, Vec<RawSyscallSite>>`: key buffers plus each
+/// Vec's inline site slots and their String buffers. The map's slot table is
+/// sized by the caller, as in `string_vec_map_heap_bytes`.
+fn raw_site_vec_map_heap_bytes(map: &DashMap<String, Vec<RawSyscallSite>>) -> usize {
+    map.iter()
+        .map(|entry| {
+            entry.key().capacity()
+                + entry.value().capacity() * std::mem::size_of::<RawSyscallSite>()
+                + entry
+                    .value()
+                    .iter()
+                    .map(|site| {
+                        site.caller_key.capacity()
+                            + site.syscall.as_ref().map_or(0, String::capacity)
+                            + site.number_symbol.as_ref().map_or(0, String::capacity)
+                    })
+                    .sum::<usize>()
+        })
+        .sum()
+}
+
+/// Heap behind one `RawUringCmdFile`: the include and site Vec buffers plus
+/// the strings they hold.
+fn uring_cmd_file_heap_bytes(file: &RawUringCmdFile) -> usize {
+    file.includes.capacity() * std::mem::size_of::<String>()
+        + file.includes.iter().map(String::capacity).sum::<usize>()
+        + file.sites.capacity() * std::mem::size_of::<RawUringCmdSite>()
+        + file
+            .sites
+            .iter()
+            .map(|site| site.caller_key.capacity())
+            .sum::<usize>()
+}
+
 /// An identifier, a parenthesised parameter list, and an opening brace — the
 /// shape of a function signature immediately followed by its body. Cheap
 /// stand-in for re-parsing an `ERROR` node's text.
@@ -146,6 +438,13 @@ fn function_like_error_regex() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"[A-Za-z_][A-Za-z0-9_]*\s*\([^;{}]*\)\s*\{").expect("static regex is valid")
     })
+}
+
+/// A trap number written as a __NR_*/SYS_* identifier; capture group 2 is
+/// the syscall name.
+fn trap_number_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(__NR_|SYS_)(.+)$").expect("static regex is valid"))
 }
 
 /// Classify an `ERROR` node as a lost function body, or `None` if it doesn't
@@ -167,6 +466,264 @@ fn degraded_region_for(node: Node, source: &[u8]) -> Option<DegradedRegion> {
     })
 }
 
+/// A function definition tree-sitter folded into an `ERROR` node, recovered
+/// from the region text: the name from the first credible signature and the
+/// byte span of its body. Both walk passes re-derive this from the node, so
+/// the synthesised node and its call scope always agree.
+struct LostFunction {
+    name: String,
+    /// 1-based line of the signature.
+    line: usize,
+    /// Lines from the opening brace to its match, for the node's metrics.
+    loc: usize,
+    /// Absolute byte offsets: just past the opening brace to the matching
+    /// close.
+    body_start: usize,
+    body_end: usize,
+}
+
+/// Words that precede a parenthesised group and a brace without naming a
+/// function. A signature candidate capturing one is a control statement.
+fn is_not_a_function_name(name: &str) -> bool {
+    let bare = name.rsplit("::").next().unwrap_or(name);
+    matches!(
+        bare,
+        "if" | "for" | "while" | "switch" | "return" | "sizeof" | "catch" | "do" | "else"
+            | "case" | "typeof" | "alignof" | "decltype" | "static_assert" | "new" | "delete"
+            | "throw" | "defined"
+    )
+}
+
+/// A function signature — name, parameter list, opening brace — with the
+/// name in capture group 1.
+fn lost_signature_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*\([^;{}]*\)\s*\{")
+            .expect("static regex is valid")
+    })
+}
+
+/// Byte offset of the brace matching the one at `open` in `text`, or None
+/// when the braces never balance. Only the first branch of each
+/// `#if`/`#else`/`#endif` conditional is counted: the branches open and
+/// close different constructs (an `if` whose `{` sits in one branch and
+/// whose `}` follows `#endif`), so counting every branch never balances.
+/// Comments, literals and directive lines are skipped.
+fn match_lost_body(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut cond = 0usize;
+    let mut skip_from: Option<usize> = None;
+    let mut i = open;
+    let mut line_start = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if line_start && b == b'#' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            let word_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let word = &text[word_start..j];
+            loop {
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                let continued = j < bytes.len() && j > word_start && bytes[j - 1] == b'\\';
+                if !continued {
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            line_start = true;
+            match word {
+                "if" | "ifdef" | "ifndef" => cond += 1,
+                "else" | "elif" => {
+                    if skip_from.is_none() && cond > 0 {
+                        skip_from = Some(cond);
+                    }
+                }
+                "endif" => {
+                    cond = cond.saturating_sub(1);
+                    if skip_from.is_some_and(|from| cond < from) {
+                        skip_from = None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'\n' => {
+                line_start = true;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                line_start = i > 0 && bytes[i - 1] == b'\n';
+            }
+            b'"' | b'\'' => {
+                let quote = b;
+                let separator = quote == b'\'' && i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                i += 1;
+                if !separator {
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                line_start = false;
+            }
+            b'{' => {
+                if skip_from.is_none() {
+                    depth += 1;
+                }
+                line_start = false;
+                i += 1;
+            }
+            b'}' => {
+                if skip_from.is_none() {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                line_start = false;
+                i += 1;
+            }
+            _ => {
+                line_start = false;
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Recover the function definition an `ERROR` node swallowed, or None when
+/// the region holds no credible signature. Conservative on purpose: a wrong
+/// guess fabricates nodes and edges, a missed region only keeps today's
+/// degraded-region note.
+fn lost_function_at(node: Node, source: &[u8]) -> Option<LostFunction> {
+    // A region nested inside a parsed function loses no definition: the
+    // enclosing function node already carries its calls.
+    let mut ancestor = node.parent();
+    while let Some(parent) = ancestor {
+        if matches!(
+            parent.kind(),
+            "function_definition" | "function_item" | "method_definition" | "template_declaration"
+        ) {
+            return None;
+        }
+        ancestor = parent.parent();
+    }
+    let text = node.utf8_text(source).ok()?;
+    let base = node.start_byte();
+    for cap in lost_signature_regex().captures_iter(text) {
+        let whole = cap.get(0)?;
+        let head = &text[..whole.start()];
+        // The lost definition's signature sits at the region start; a
+        // candidate deep in the region is a recovered fragment.
+        if head.matches('\n').count() > 40 {
+            break;
+        }
+        // A candidate on a directive line is macro text, not a definition.
+        let line_start = head.rfind('\n').map_or(0, |pos| pos + 1);
+        if text[line_start..whole.start()].trim_start().starts_with('#') {
+            continue;
+        }
+        let name_cap = cap.get(1)?;
+        let name = name_cap.as_str();
+        if is_not_a_function_name(name) {
+            continue;
+        }
+        // A real parameter list has balanced parens. The regex allows any
+        // non-brace bytes between the parens, so without this check a match
+        // can start in a comment or a macro invocation and swallow a
+        // neighbouring declaration up to its body brace.
+        let Some(open_rel) = text[name_cap.end()..whole.end()].find('(') else {
+            continue;
+        };
+        let open_paren = name_cap.end() + open_rel;
+        let Some(close_paren) = text[..whole.end()].rfind(')') else {
+            continue;
+        };
+        if close_paren <= open_paren {
+            continue;
+        }
+        let mut paren_depth = 0i32;
+        let mut balanced = true;
+        for &b in &text.as_bytes()[open_paren + 1..close_paren] {
+            match b {
+                b'(' => paren_depth += 1,
+                b')' => {
+                    paren_depth -= 1;
+                    if paren_depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !balanced || paren_depth != 0 {
+            continue;
+        }
+        // A recovered child definition of the same name already enters the
+        // graph as a real node; synthesising it would only duplicate it.
+        let mut cursor = node.walk();
+        let recovered = node.children(&mut cursor).any(|child| {
+            child.kind() == "function_definition"
+                && extract_function_name(child, source).as_deref() == Some(name)
+        });
+        if recovered {
+            continue;
+        }
+        let open = whole.end() - 1;
+        let close = match_lost_body(text, open).or_else(|| {
+            // Braces never balanced: bound the body at the next recovered
+            // definition rather than leaving the region unrecovered.
+            let mut cursor = node.walk();
+            let next = node
+                .children(&mut cursor)
+                .filter(|child| child.kind() == "function_definition")
+                .map(|child| child.start_byte() - base)
+                .find(|&start| start > open);
+            next
+        })?;
+        return Some(LostFunction {
+            name: name.to_string(),
+            line: node.start_position().row + 1 + head.matches('\n').count(),
+            loc: text[open..close].matches('\n').count() + 1,
+            body_start: base + open + 1,
+            body_end: base + close,
+        });
+    }
+    None
+}
+
 impl CallGraph {
     pub fn new() -> Self {
         Self {
@@ -174,10 +731,12 @@ impl CallGraph {
             file_functions: DashMap::new(),
             name_index: DashMap::new(),
             degraded: DashMap::new(),
+            syscall_sites: DashMap::new(),
+            uring_cmd_files: DashMap::new(),
         }
     }
 
-    /// Estimated heap held by this call graph: the three DashMaps' slot tables,
+    /// Estimated heap held by this call graph: the DashMaps' slot tables,
     /// their String keys, and the CallNodes with their CallEdge vectors. DashMap
     /// does not expose slot capacity, so per-map table overhead is approximated
     /// from len().
@@ -220,7 +779,19 @@ impl CallGraph {
                 })
                 .sum::<usize>();
 
-        nodes + file_functions + name_index + degraded
+        let syscall_sites =
+            hashmap_table_bytes::<String, Vec<RawSyscallSite>>(self.syscall_sites.len())
+                + raw_site_vec_map_heap_bytes(&self.syscall_sites);
+
+        let uring_cmd_files =
+            hashmap_table_bytes::<String, RawUringCmdFile>(self.uring_cmd_files.len())
+                + self
+                    .uring_cmd_files
+                    .iter()
+                    .map(|entry| entry.key().capacity() + uring_cmd_file_heap_bytes(entry.value()))
+                    .sum::<usize>();
+
+        nodes + file_functions + name_index + degraded + syscall_sites + uring_cmd_files
     }
 
     /// Build call graph from parsed files
@@ -352,6 +923,8 @@ impl CallGraph {
         mut incoming: Option<&mut Vec<(String, CallEdge)>>,
     ) {
         self.degraded.remove(file_path);
+        self.syscall_sites.remove(file_path);
+        self.uring_cmd_files.remove(file_path);
 
         let function_names = self
             .file_functions
@@ -653,8 +1226,13 @@ impl CallGraph {
 
         for func in &functions {
             let key = Self::qualified_key(path, &func.name);
+            // Key name_index by the bare name (last :: segment), not the
+            // full func.name: out-of-class C++ member definitions carry the
+            // qualified name (WorkerPool::scale_up_worker), but call sites
+            // and resolve_callee use the bare name (scale_up_worker).
+            let bare_name = func.name.rsplit("::").next().unwrap_or(&func.name);
             self.name_index
-                .entry(func.name.clone())
+                .entry(bare_name.to_string())
                 .or_default()
                 .push(key.clone());
             self.nodes.insert(key, func.clone());
@@ -697,6 +1275,24 @@ impl CallGraph {
             if node.kind() == "ERROR" {
                 if let Some(region) = degraded_region_for(node, source) {
                     degraded.push(region);
+                }
+                // Recover the swallowed definition so queries see the
+                // function and its calls. The degraded marking above stays,
+                // so answers still flag the region as recovered from
+                // unparseable text. The call walk re-derives the same span
+                // from this node to scope the body's calls to it.
+                if let Some(lost) = lost_function_at(node, source) {
+                    functions.push(CallNode {
+                        name: lost.name,
+                        file_path: path.to_string(),
+                        line: lost.line,
+                        calls: Vec::new(),
+                        called_by: Vec::new(),
+                        metrics: FunctionMetrics {
+                            loc: lost.loc,
+                            ..Default::default()
+                        },
+                    });
                 }
             }
             if cursor.goto_first_child() {
@@ -812,6 +1408,119 @@ impl CallGraph {
         Ok(())
     }
 
+    /// UAPI header -> kernel handlers for IORING_OP_URING_CMD submissions.
+    /// liburing hides the trap behind plain functions, so without this table
+    /// the workspace join cannot name the kernel handlers and io_uring users
+    /// stay invisible to the boundary.
+    pub(crate) const URING_CMD_HANDLERS: &[(&str, &[&str])] = &[
+        (
+            "linux/ublk_cmd.h",
+            &[
+                "ublk_ctrl_uring_cmd",
+                "ublk_ch_uring_cmd",
+                "ublk_ch_batch_io_uring_cmd",
+            ],
+        ),
+        (
+            "linux/nvme_ioctl.h",
+            &[
+                "nvme_dev_uring_cmd",
+                "nvme_ns_chr_uring_cmd",
+                "nvme_ns_head_chr_uring_cmd",
+            ],
+        ),
+        ("linux/fuse.h", &["fuse_uring_cmd"]),
+        ("fuse_kernel.h", &["fuse_uring_cmd"]),
+        ("linux/btrfs.h", &["btrfs_uring_cmd"]),
+        ("linux/blkdev.h", &["blkdev_uring_cmd"]),
+    ];
+
+    /// True for a trap-wrapper callee name: `syscall` or `__syscall` exactly,
+    /// or `syscall`, `__syscall`, `__do_syscall` followed by a single digit
+    /// 0-6 (`syscall0..6`, `__syscall0..6`, `__do_syscall0..6`).
+    fn is_trap_wrapper(name: &str) -> bool {
+        if matches!(name, "syscall" | "__syscall") {
+            return true;
+        }
+        ["syscall", "__syscall", "__do_syscall"]
+            .iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix).is_some_and(|rest| {
+                    rest.len() == 1 && matches!(rest.as_bytes()[0], b'0'..=b'6')
+                })
+            })
+    }
+
+    /// Record a trap-wrapper call site under the call-file key. `edge.target`
+    /// is the bare callee identifier, before resolution. A first argument
+    /// that is a __NR_*/SYS_* identifier records the syscall name and the
+    /// number symbol as written; any other first argument (a variable, macro
+    /// or cast) records the site with no name, which the engine counts as
+    /// trap_number_not_literal. Inline-asm traps are not call expressions and
+    /// are never recorded here.
+    fn collect_syscall_site(
+        &self,
+        node: Node,
+        source: &[u8],
+        path: &str,
+        caller_key: &str,
+        edge: &CallEdge,
+    ) {
+        if node.kind() != "call_expression" || !Self::is_trap_wrapper(&edge.target) {
+            return;
+        }
+        let mut syscall = None;
+        let mut number_symbol = None;
+        if let Some(argument) = node
+            .child_by_field_name("arguments")
+            .and_then(|arguments| {
+                let mut cursor = arguments.walk();
+                let first = arguments.named_children(&mut cursor).next();
+                first
+            })
+            .filter(|argument| argument.kind() == "identifier")
+        {
+            let text = argument
+                .utf8_text(source)
+                .expect("identifier text of a &str source is valid UTF-8");
+            if let Some(captures) = trap_number_regex().captures(text) {
+                syscall = Some(captures[2].to_string());
+                number_symbol = Some(text.to_string());
+            }
+        }
+        self.syscall_sites
+            .entry(path.to_string())
+            .or_default()
+            .push(RawSyscallSite {
+                caller_key: caller_key.to_string(),
+                syscall,
+                number_symbol,
+                call_line: edge.line,
+            });
+    }
+
+    /// True when `node` is an assignment_expression storing IORING_OP_URING_CMD
+    /// into an opcode field (`sqe->opcode = IORING_OP_URING_CMD`). Any other
+    /// opcode or target never matches, so plain io_uring traffic stays out of
+    /// the URING_CMD join.
+    fn is_uring_cmd_opcode_assignment(node: Node, source: &[u8]) -> bool {
+        let Some(left) = node.child_by_field_name("left") else {
+            return false;
+        };
+        if left.kind() != "field_expression" {
+            return false;
+        }
+        let opcode_field = left
+            .child_by_field_name("field")
+            .and_then(|field| field.utf8_text(source).ok())
+            == Some("opcode");
+        let uring_cmd_opcode = node
+            .child_by_field_name("right")
+            .and_then(|right| right.utf8_text(source).ok())
+            == Some("IORING_OP_URING_CMD");
+        opcode_field && uring_cmd_opcode
+    }
+
     fn walk_for_calls(
         &self,
         cursor: &mut tree_sitter::TreeCursor,
@@ -825,9 +1534,47 @@ impl CallGraph {
         // top-level calls after a function body get charged to that function.
         let mut scope_stack: Vec<(usize, Option<String>)> = Vec::new();
         let mut depth: usize = 0;
+        // Bodies recovered from ERROR regions: (start, end, caller key) in
+        // absolute bytes. A call no parsed function encloses attributes to
+        // the synthesised function when its bytes fall inside a span.
+        let mut lost_scopes: Vec<(usize, usize, String)> = Vec::new();
+        // Includes and submission sites are buffered and stored together when
+        // the file walk ends: the join reads the includes beside the sites,
+        // and a file with no submission stores nothing.
+        let mut includes: Vec<String> = Vec::new();
+        let mut uring_cmd_sites: Vec<RawUringCmdSite> = Vec::new();
         loop {
             let node = cursor.node();
             let kind = node.kind();
+
+            if kind == "ERROR" {
+                if let Some(lost) = lost_function_at(node, source) {
+                    let key = Self::qualified_key(path, &lost.name);
+                    if self.nodes.contains_key(&key) {
+                        lost_scopes.push((lost.body_start, lost.body_end, key));
+                    }
+                }
+            }
+
+            // Capture #include paths for the URING_CMD join, angle-bracket and
+            // quoted alike; the node text keeps the delimiters the handler
+            // table keys omit.
+            if kind == "preproc_include" {
+                if let Some(lib) = node
+                    .child_by_field_name("path")
+                    .filter(|include_path| {
+                        matches!(include_path.kind(), "system_lib_string" | "string_literal")
+                    })
+                {
+                    if let Ok(text) = lib.utf8_text(source) {
+                        includes.push(
+                            text.trim_start_matches(['<', '"'])
+                                .trim_end_matches(['>', '"'])
+                                .to_string(),
+                        );
+                    }
+                }
+            }
 
             // Leave any function scope whose definition node sits at or above the
             // current depth: a node at depth d cannot be inside such a function.
@@ -884,7 +1631,18 @@ impl CallGraph {
                 "call_expression" | "call" | "method_call_expression" | "invocation_expression"
             ) && !names_function
             {
-                if let Some(ref caller_key) = current_function {
+                // A call no parsed function encloses may still lie inside a
+                // body recovered from an ERROR region: attribute it to the
+                // synthesised function when its bytes fall in the span.
+                let caller = current_function.as_ref().or_else(|| {
+                    lost_scopes
+                        .iter()
+                        .find(|(start, end, _)| {
+                            node.start_byte() >= *start && node.end_byte() <= *end
+                        })
+                        .map(|(_, _, key)| key)
+                });
+                if let Some(caller_key) = caller {
                     if let Some(edge) = self.extract_call_edge(node, source, path) {
                         // Resolve callee with scope hint for disambiguation
                         let callee_key =
@@ -895,6 +1653,21 @@ impl CallGraph {
                             let mut resolved_edge = edge.clone();
                             resolved_edge.target = callee_key.clone();
                             caller_node.calls.push(resolved_edge);
+                            self.collect_syscall_site(
+                                node,
+                                source,
+                                path,
+                                caller_key.as_str(),
+                                &edge,
+                            );
+                            // liburing hides the trap behind a plain function,
+                            // so the trap-wrapper check above never sees it.
+                            if edge.target == "io_uring_prep_uring_cmd" {
+                                uring_cmd_sites.push(RawUringCmdSite {
+                                    caller_key: caller_key.clone(),
+                                    call_line: edge.line,
+                                });
+                            }
                         }
 
                         // Add to callee's incoming calls
@@ -911,6 +1684,34 @@ impl CallGraph {
                             });
                         }
                     }
+                }
+            }
+
+            // Without this edge a function reached only through a pointer,
+            // e.g. a callback passed by name, has no caller.
+            if kind == "identifier" {
+                let caller = current_function.as_ref().or_else(|| {
+                    lost_scopes
+                        .iter()
+                        .find(|(start, end, _)| {
+                            node.start_byte() >= *start && node.end_byte() <= *end
+                        })
+                        .map(|(_, _, key)| key)
+                });
+                if let Some(caller_key) = caller {
+                    self.record_address_taken_edge(node, source, path, caller_key);
+                }
+            }
+
+            // A hand-written SQE opcode assignment instead of the liburing
+            // helper: without this check the join misses those submissions.
+            if kind == "assignment_expression" && Self::is_uring_cmd_opcode_assignment(node, source)
+            {
+                if let Some(ref caller_key) = current_function {
+                    uring_cmd_sites.push(RawUringCmdSite {
+                        caller_key: caller_key.clone(),
+                        call_line: node.start_position().row + 1,
+                    });
                 }
             }
 
@@ -938,6 +1739,17 @@ impl CallGraph {
 
             loop {
                 if depth == 0 {
+                    // Store the includes only beside actual sites: a file with
+                    // no submission has nothing for the join to read.
+                    if !uring_cmd_sites.is_empty() {
+                        self.uring_cmd_files.insert(
+                            path.to_string(),
+                            RawUringCmdFile {
+                                includes: std::mem::take(&mut includes),
+                                sites: std::mem::take(&mut uring_cmd_sites),
+                            },
+                        );
+                    }
                     return;
                 }
                 cursor.goto_parent();
@@ -1159,6 +1971,76 @@ impl CallGraph {
             confirmed_by: SourceSet::TREE_SITTER,
             line_conflicts: Vec::new(),
         })
+    }
+
+    /// Record an edge from `caller_key` to the function whose address the
+    /// identifier at `node` takes in value position; without the edge a
+    /// callback reached only through a pointer has no caller.
+    fn record_address_taken_edge(&self, node: Node, source: &[u8], path: &str, caller_key: &str) {
+        let Some(parent) = node.parent() else {
+            return;
+        };
+        // The callee of a call is a direct edge, not an address taken.
+        if matches!(
+            parent.kind(),
+            "call_expression" | "call" | "method_call_expression" | "invocation_expression"
+        ) && parent.child_by_field_name("function") == Some(node)
+        {
+            return;
+        }
+        // Value positions only: a declaration or a parameter is not an address
+        // taken. pointer_expression is `&name`, initializer_pair a designated
+        // initializer `.field = name`.
+        const VALUE_PARENTS: &[&str] = &[
+            "argument_list",
+            "init_declarator",
+            "assignment_expression",
+            "binary_expression",
+            "unary_expression",
+            "pointer_expression",
+            "return_statement",
+            "parenthesized_expression",
+            "initializer_list",
+            "initializer_pair",
+            "conditional_expression",
+            "cast_expression",
+        ];
+        if !VALUE_PARENTS.contains(&parent.kind()) {
+            return;
+        }
+        let Ok(name) = node.utf8_text(source) else {
+            return;
+        };
+        // Only a name with a definition in the repo resolves to an edge.
+        if !self.name_index.contains_key(name) {
+            return;
+        }
+        let callee_key = self.resolve_callee(name, path, None);
+        // resolve_callee returns the bare name unchanged when no definition
+        // matches; such a name must not become an edge target.
+        if callee_key == name {
+            return;
+        }
+        let edge = CallEdge {
+            target: callee_key.clone(),
+            file_path: path.to_string(),
+            line: node.start_position().row + 1,
+            column: node.start_position().column + 1,
+            call_type: CallType::FunctionPointer,
+            scope_hint: None,
+            confirmed_by: SourceSet::TREE_SITTER,
+            line_conflicts: Vec::new(),
+        };
+        if let Some(mut caller_node) = self.nodes.get_mut(caller_key) {
+            caller_node.calls.push(edge.clone());
+        }
+        if let Some(mut callee_node) = self.nodes.get_mut(callee_key.as_str()) {
+            callee_node.called_by.push(CallEdge {
+                target: caller_key.to_string(),
+                scope_hint: None,
+                ..edge
+            });
+        }
     }
 
     /// The callee named at a call node: its bare name, the call form, and the
@@ -1625,6 +2507,70 @@ impl CallGraph {
         self.edges_of(function, |node| &node.calls)
     }
 
+    /// (bare_name, SymbolLocation) for every function defined in this graph.
+    /// Unresolved external calls exist only as bare-name edge targets, never as
+    /// nodes, so iterating nodes yields definitions only. `repo` fills
+    /// SymbolLocation.repo, which a per-repo CallGraph does not store.
+    pub fn iter_definitions(&self, repo: &str) -> Vec<(String, SymbolLocation)> {
+        self.nodes
+            .iter()
+            .map(|entry| {
+                let node = entry.value();
+                (
+                    node.name.clone(),
+                    SymbolLocation {
+                        repo: repo.to_string(),
+                        key: entry.key().clone(),
+                        file_path: node.file_path.clone(),
+                        line: node.line,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// True if `key` names a node defined in THIS graph (edge is intra-repo).
+    pub fn contains_node(&self, key: &str) -> bool {
+        self.nodes.contains_key(key)
+    }
+
+    /// SymbolLocation for a node key in this graph; `repo` fills
+    /// SymbolLocation.repo, which a per-repo CallGraph does not store.
+    /// Callers guard with `contains_node` first, so a missing key is a caller
+    /// bug and panics here.
+    pub fn location_of(&self, repo: &str, key: &str) -> SymbolLocation {
+        let node = self
+            .nodes
+            .get(key)
+            .expect("location_of: key does not name a node in this graph");
+        SymbolLocation {
+            repo: repo.to_string(),
+            key: key.to_string(),
+            file_path: node.file_path.clone(),
+            line: node.line,
+        }
+    }
+
+    /// The raw trap-wrapper call sites, keyed by call file, cloned out of the
+    /// map so the caller holds no syscall_sites shard lock while resolving
+    /// caller keys in `nodes`: the call walk locks nodes before syscall_sites,
+    /// and a reader locking syscall_sites before nodes can deadlock with it.
+    pub(crate) fn raw_syscall_sites(&self) -> Vec<(String, Vec<RawSyscallSite>)> {
+        self.syscall_sites
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect()
+    }
+
+    /// The raw URING_CMD submission sites with their files' includes, cloned
+    /// out of the map for the same lock-order reason as raw_syscall_sites.
+    pub(crate) fn raw_uring_cmd_files(&self) -> Vec<(String, RawUringCmdFile)> {
+        self.uring_cmd_files
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect()
+    }
+
     /// Get transitive callers (all functions that eventually call this) - with fuzzy matching
     pub fn get_transitive_callers(&self, function: &str, max_depth: usize) -> Vec<(String, usize)> {
         let mut result = Vec::new();
@@ -2045,6 +2991,19 @@ pub(crate) fn file_of_key(key: &str) -> &str {
     key.rsplit_once("::").map(|(file, _)| file).unwrap_or(key)
 }
 
+/// A repo and node key joined by a NUL byte for workspace edge indices.
+pub fn endpoint_id(repo: &str, key: &str) -> String {
+    format!("{repo}\0{key}")
+}
+
+/// The bare function name in a qualified key; a bare name passes through.
+pub fn bare_name_of(target: &str) -> &str {
+    target
+        .rsplit_once("::")
+        .map(|(_, name)| name)
+        .unwrap_or(target)
+}
+
 /// The method part of a receiver-qualified query (`TestRunner.run_one` ->
 /// `run_one`). `None` for a plain name, and for anything path-qualified, which
 /// the `::` and `/` rules already resolve.
@@ -2150,6 +3109,122 @@ mod tests {
         assert!(callees[0].target.ends_with("xyz_setup"));
         assert!(graph.get_callers("xyz_init").is_empty());
         assert_eq!(graph.get_callees("xyz_lock").len(), 2);
+    }
+
+    /// Build a CallGraph from one C source file for the extraction tests.
+    fn graph_from_c_source(file_name: &str, content: &str) -> CallGraph {
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        let tree = parser
+            .parse_to_tree(std::path::Path::new(file_name), content)
+            .unwrap();
+        graph
+            .build_from_files(&[(file_name.to_string(), content.to_string(), tree)])
+            .unwrap();
+        graph
+    }
+
+    #[test]
+    fn callback_passed_by_name_gets_a_function_pointer_edge() {
+        // ublk_drv.c registers ublk_ch_release_work_fn through
+        // INIT_DELAYED_WORK(&ub->exit_work, ublk_ch_release_work_fn); no
+        // direct call exists, so the registrant must show up as a caller.
+        let content = "struct ublk_ch { int exit_work; };\n\
+                       void ublk_ch_release_work_fn(void) {}\n\
+                       void ublk_ch_init(struct ublk_ch *ub)\n\
+                       {\n\
+                       \tINIT_DELAYED_WORK(&ub->exit_work, ublk_ch_release_work_fn);\n\
+                       }\n";
+        let graph = graph_from_c_source("ublk_drv.c", content);
+
+        let callers = graph.get_callers("ublk_ch_release_work_fn");
+        assert_eq!(callers.len(), 1, "callers: {callers:?}");
+        assert!(callers[0].target.ends_with("ublk_ch_init"));
+        assert_eq!(callers[0].call_type, CallType::FunctionPointer);
+    }
+
+    #[test]
+    fn variable_argument_gets_no_function_pointer_edge() {
+        let content = "void ublk_ch_release_work_fn(void) {}\n\
+                       void takes_int(int value) {}\n\
+                       void ublk_ch_init(void) { int work = 0; takes_int(work); }\n";
+        let graph = graph_from_c_source("ublk_drv.c", content);
+
+        assert!(graph.get_callers("ublk_ch_release_work_fn").is_empty());
+        let callees = graph.get_callees("ublk_ch_init");
+        assert!(
+            callees
+                .iter()
+                .all(|edge| edge.call_type != CallType::FunctionPointer),
+            "callees: {callees:?}"
+        );
+    }
+
+    #[test]
+    fn direct_call_keeps_call_type_direct() {
+        let content = "void callback(void) {}\n\
+                       void registrant(void) { callback(); }\n";
+        let graph = graph_from_c_source("direct.c", content);
+
+        // Exactly one edge: the callee identifier is not also recorded as an
+        // address taken.
+        let callers = graph.get_callers("callback");
+        assert_eq!(callers.len(), 1, "callers: {callers:?}");
+        assert_eq!(callers[0].call_type, CallType::Direct);
+    }
+
+    #[test]
+    fn declaration_and_parameter_get_no_function_pointer_edge() {
+        let content = "void callback(void);\n\
+                       void callback(void) {}\n\
+                       void takes_cb(void (*callback)(void)) {}\n";
+        let graph = graph_from_c_source("decl.c", content);
+
+        assert!(graph.get_callers("callback").is_empty());
+        assert!(graph.get_callees("takes_cb").is_empty());
+    }
+
+    #[test]
+    fn if_split_body_is_recovered_with_its_calls() {
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        // An `if` whose opening brace sits in the `#if` branch and whose
+        // body and close follow `#endif`: tree-sitter folds the whole
+        // function into one ERROR node.
+        let content = "int lost_fn(int error)\n{\n\tint out;\n\n#if defined(A)\n\tconst char *str = describe(error);\n\tif ((str == 0 && error != 0) || error > 0) {\n#else\n\tif (error <= -1000 || error > 0) {\n#endif\n\t\tlog_msg(\"bad %i\", error);\n\t\terror = -1;\n\t}\n\n\tout = error;\n\treturn send_msg(out);\n}\n\nint next_fn(void)\n{\n\treturn lost_fn(0);\n}\n";
+        let tree = parser
+            .parse_to_tree(std::path::Path::new("split.c"), content)
+            .unwrap();
+        graph
+            .build_from_files(&[("split.c".to_string(), content.to_string(), tree)])
+            .unwrap();
+
+        // The swallowed definition is back, with the calls its body makes.
+        assert!(graph.find_function("lost_fn").is_some());
+        let callees = graph.get_callees("lost_fn");
+        for expected in ["describe", "log_msg", "send_msg"] {
+            assert!(
+                callees.iter().any(|e| e.target.ends_with(expected)),
+                "missing callee {expected} in {callees:?}"
+            );
+        }
+        // A caller outside the region resolves against the recovered node.
+        let callers = graph.get_callers("lost_fn");
+        assert!(
+            callers.iter().any(|e| e.target.ends_with("next_fn")),
+            "missing caller in {callers:?}"
+        );
+        // The degraded marking stays: the region was recovered from text.
+        assert!(graph.degraded_summary().is_some());
+    }
+
+    #[test]
+    fn lost_signature_keywords_are_not_functions() {
+        for word in ["if", "for", "while", "switch", "return", "sizeof", "catch"] {
+            assert!(is_not_a_function_name(word), "{word}");
+        }
+        assert!(!is_not_a_function_name("fuse_send_reply_iov_nofree"));
+        assert!(!is_not_a_function_name("WorkerPool::execute"));
     }
 
     #[test]
@@ -3828,9 +4903,10 @@ void run_case(void) { probe(); }
 
     fn insert_test_node(graph: &CallGraph, file: &str, node: CallNode) {
         let key = CallGraph::qualified_key(file, &node.name);
+        let bare_name = node.name.rsplit("::").next().unwrap_or(&node.name);
         graph
             .name_index
-            .entry(node.name.clone())
+            .entry(bare_name.to_string())
             .or_default()
             .push(key.clone());
         graph.nodes.insert(key, node);
@@ -3871,6 +4947,30 @@ void run_case(void) { probe(); }
         let result2 = graph.resolve_callee("run", "src/main.rs", None);
         assert_eq!(result1, result2, "resolve_callee must be deterministic");
         assert_eq!(result1, "src/agents/mod.rs::run");
+    }
+
+    #[test]
+    fn test_resolve_callee_cpp_out_of_class_member_bare_name() {
+        let graph = CallGraph::new();
+
+        // Out-of-class C++ member definition: the extracted name is the
+        // qualified identifier, but call sites use the bare name.
+        insert_test_node(
+            &graph,
+            "src/worker/pool.cpp",
+            CallNode {
+                name: "WorkerPool::scale_up_worker".to_string(),
+                file_path: "src/worker/pool.cpp".to_string(),
+                line: 100,
+                calls: Vec::new(),
+                called_by: Vec::new(),
+                metrics: FunctionMetrics::default(),
+            },
+        );
+
+        // A call site using the bare name must resolve to the qualified key.
+        let result = graph.resolve_callee("scale_up_worker", "src/worker/pool.cpp", None);
+        assert_eq!(result, "src/worker/pool.cpp::WorkerPool::scale_up_worker");
     }
 
     #[test]
@@ -4028,5 +5128,296 @@ void run_case(void) { probe(); }
 
         // Unknown name -> empty vector, not panic / not None.
         assert!(graph.lookup_by_name("does_not_exist").is_empty());
+    }
+
+    fn workspace_definition(
+        repo: &str,
+        file_path: &str,
+        name: &str,
+        line: usize,
+    ) -> SymbolLocation {
+        SymbolLocation {
+            repo: repo.to_string(),
+            key: CallGraph::qualified_key(file_path, name),
+            file_path: file_path.to_string(),
+            line,
+        }
+    }
+
+    // The workspace has one helper definition, in repo-b, and repo-a lists no
+    // links_to. Without a dep_order entry nothing links, not even a unique
+    // definition.
+    #[test]
+    fn resolve_external_without_dep_order_links_nothing() {
+        let ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "helper");
+
+        assert!(resolved.is_none());
+    }
+
+    // The workspace has helper definitions in repo-b and repo-c.
+    // Resolving helper from repo-a returns None.
+    #[test]
+    fn resolve_external_rejects_multiple_definitions() {
+        let ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![
+                workspace_definition("repo-b", "lib/helper.c", "helper", 7),
+                workspace_definition("repo-c", "src/helper.c", "helper", 9),
+            ],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "helper");
+
+        assert!(resolved.is_none());
+    }
+
+    // Setup: repo-a declares repo-c before repo-b, and both define helper.
+    // Action: resolve helper from repo-a with that dependency order.
+    // Checked result: repo-c is selected with ManifestOrder.
+    #[test]
+    fn resolve_external_uses_declared_dependency_order() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![
+                workspace_definition("repo-b", "lib/helper.c", "helper", 7),
+                workspace_definition("repo-c", "src/helper.c", "helper", 9),
+            ],
+        );
+        ws.dep_order.insert(
+            "repo-a".to_string(),
+            vec!["repo-c".to_string(), "repo-b".to_string()],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "helper").unwrap();
+
+        assert_eq!(resolved.kind, ResolutionKind::ManifestOrder);
+        assert_eq!(resolved.loc.repo, "repo-c");
+    }
+
+    // Repo-a declares only repo-b. Repo-b and repo-c define helper.
+    // Resolution from repo-a returns repo-b with ManifestOrder, not Unique
+    // after dependency filtering.
+    #[test]
+    fn resolve_external_marks_a_restricted_definition_manifest_order() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![
+                workspace_definition("repo-b", "lib/helper.c", "helper", 7),
+                workspace_definition("repo-c", "src/helper.c", "helper", 9),
+            ],
+        );
+        ws.dep_order
+            .insert("repo-a".to_string(), vec!["repo-b".to_string()]);
+
+        let resolved = ws.resolve_external("repo-a", "helper").unwrap();
+
+        assert_eq!(resolved.kind, ResolutionKind::ManifestOrder);
+        assert_eq!(resolved.loc.repo, "repo-b");
+    }
+
+    // Repo-a declares repo-b, the only repo defining helper.
+    // Without the global uniqueness check, resolution from repo-a reports
+    // ManifestOrder instead of Unique.
+    #[test]
+    fn resolve_external_keeps_a_globally_unique_definition_unique() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
+        );
+        ws.dep_order
+            .insert("repo-a".to_string(), vec!["repo-b".to_string()]);
+
+        let resolved = ws.resolve_external("repo-a", "helper").unwrap();
+
+        assert_eq!(resolved.kind, ResolutionKind::Unique);
+        assert_eq!(resolved.loc.repo, "repo-b");
+    }
+
+    // Repo-a declares repo-c. Only repo-b defines helper.
+    // Without dependency restriction, resolution from repo-a links repo-b
+    // instead of returning None.
+    #[test]
+    fn resolve_external_rejects_definitions_outside_declared_dependencies() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
+        );
+        ws.dep_order
+            .insert("repo-a".to_string(), vec!["repo-c".to_string()]);
+
+        let resolved = ws.resolve_external("repo-a", "helper");
+
+        assert!(resolved.is_none());
+    }
+
+    // The workspace has one definition, named helper.
+    // Resolving missing from repo-a returns None.
+    #[test]
+    fn resolve_external_rejects_an_unknown_name() {
+        let ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "missing");
+
+        assert!(resolved.is_none());
+    }
+
+    // The workspace has one helper definition, in repo-a.
+    // Resolving helper from repo-a returns None.
+    #[test]
+    fn resolve_external_rejects_a_same_repo_definition() {
+        let ws = WorkspaceCallGraph::default();
+        ws.defs.insert(
+            "helper".to_string(),
+            vec![workspace_definition("repo-a", "src/helper.c", "helper", 5)],
+        );
+
+        let resolved = ws.resolve_external("repo-a", "helper");
+
+        assert!(resolved.is_none());
+    }
+
+    // A call edge between two repo roles has one of four role pairs.
+    // Classifying all four pairs.
+    // Same-role pairs Allow, userspace->kernel is SyscallOnly,
+    // kernel->userspace is Forbidden.
+    #[test]
+    fn classify_edge_maps_all_four_role_pairs() {
+        assert_eq!(
+            classify_edge(RepoRole::Userspace, RepoRole::Userspace),
+            BoundaryVerdict::Allow
+        );
+        assert_eq!(
+            classify_edge(RepoRole::Kernel, RepoRole::Kernel),
+            BoundaryVerdict::Allow
+        );
+        assert_eq!(
+            classify_edge(RepoRole::Userspace, RepoRole::Kernel),
+            BoundaryVerdict::SyscallOnly
+        );
+        assert_eq!(
+            classify_edge(RepoRole::Kernel, RepoRole::Userspace),
+            BoundaryVerdict::Forbidden
+        );
+    }
+
+    // The workspace roles map holds only repo-b, with the Kernel role.
+    // Reading the role of repo-b and of repo-a, which has no entry.
+    // repo-b reports Kernel; repo-a reports the Userspace default.
+    #[test]
+    fn role_of_reads_the_map_and_defaults_to_userspace() {
+        let mut ws = WorkspaceCallGraph::default();
+        ws.roles.insert("repo-b".to_string(), RepoRole::Kernel);
+
+        assert_eq!(ws.role_of("repo-b"), RepoRole::Kernel);
+        assert_eq!(ws.role_of("repo-a"), RepoRole::Userspace);
+    }
+
+    // Setup: one C file holding a native and a compat definition of the same
+    // syscall, each body calling its own probe function defined in that file.
+    // Action: build the call graph from the file. Checked result: the two
+    // entries are separate nodes, and each body's call reaches only its own
+    // entry's probe, not the other's.
+    #[test]
+    fn compat_syscall_define_gets_its_own_node() {
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        let content = "static void native_probe(void) {}\n\
+                       static void compat_probe(void) {}\n\
+                       \n\
+                       SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)\n\
+                       {\n\
+                       \tnative_probe();\n\
+                       }\n\
+                       \n\
+                       COMPAT_SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)\n\
+                       {\n\
+                       \tcompat_probe();\n\
+                       }\n";
+        let tree = parser
+            .parse_to_tree(std::path::Path::new("t.c"), content)
+            .unwrap();
+        graph
+            .build_from_files(&[("t.c".to_string(), content.to_string(), tree)])
+            .unwrap();
+
+        assert!(graph.contains_node("t.c::ioctl"));
+        assert!(graph.contains_node("t.c::compat_sys_ioctl"));
+        let native_callees = graph.get_callees("t.c::ioctl");
+        assert!(
+            native_callees
+                .iter()
+                .any(|edge| edge.target.ends_with("native_probe")),
+            "t.c::ioctl should reach native_probe — got {:?}",
+            native_callees.iter().map(|e| &e.target).collect::<Vec<_>>()
+        );
+        assert!(!native_callees
+            .iter()
+            .any(|edge| edge.target.ends_with("compat_probe")));
+        let compat_callees = graph.get_callees("t.c::compat_sys_ioctl");
+        assert!(
+            compat_callees
+                .iter()
+                .any(|edge| edge.target.ends_with("compat_probe")),
+            "t.c::compat_sys_ioctl should reach compat_probe — got {:?}",
+            compat_callees.iter().map(|e| &e.target).collect::<Vec<_>>()
+        );
+        assert!(!compat_callees
+            .iter()
+            .any(|edge| edge.target.ends_with("native_probe")));
+    }
+
+    #[test]
+    fn call_walk_collects_raw_sites_for_trap_wrapper_calls() {
+        // Setup: one C file where f traps with a __NR_ literal, g traps with
+        // a variable number, and h makes an ordinary call.
+        let parser = crate::parser::LanguageParser::new().unwrap();
+        let graph = CallGraph::new();
+        let content = "long syscall(long number, ...);\n\
+                       void f(void) {\n    syscall(__NR_foo, 1);\n}\n\
+                       void g(void) {\n    long nr = 5;\n    syscall(nr, 1);\n}\n\
+                       void h(void) {\n    helper();\n}\n";
+        let tree = parser
+            .parse_to_tree(std::path::Path::new("t.c"), content)
+            .unwrap();
+        // Action: build the call graph; the call walk collects the sites.
+        graph
+            .build_from_files(&[("t.c".to_string(), content.to_string(), tree)])
+            .unwrap();
+        // Checked result: one literal site for f at line 3, one nameless site
+        // for g at line 7, and no site for h's ordinary call.
+        let sites = graph
+            .syscall_sites
+            .get("t.c")
+            .map(|entry| entry.value().clone())
+            .unwrap_or_default();
+        assert_eq!(sites.len(), 2);
+        let literal: Vec<&RawSyscallSite> =
+            sites.iter().filter(|site| site.syscall.is_some()).collect();
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].caller_key, "t.c::f");
+        assert_eq!(literal[0].syscall.as_deref(), Some("foo"));
+        assert_eq!(literal[0].number_symbol.as_deref(), Some("__NR_foo"));
+        assert_eq!(literal[0].call_line, 3);
+        let nameless: Vec<&RawSyscallSite> =
+            sites.iter().filter(|site| site.syscall.is_none()).collect();
+        assert_eq!(nameless.len(), 1);
+        assert_eq!(nameless[0].caller_key, "t.c::g");
+        assert_eq!(nameless[0].number_symbol, None);
+        assert_eq!(nameless[0].call_line, 7);
     }
 }

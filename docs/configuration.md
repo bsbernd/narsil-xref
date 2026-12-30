@@ -108,6 +108,17 @@ profiles:
   (absolute paths also work). They override the global `--index-filter` /
   `--lsp-scope` flags for that repo; a repo without its own list falls back to
   those flags.
+- **`links_to`** — repos this repo's calls may link into, as paths. A
+  cross-repo call resolves only into a listed repo, in listed order (the first
+  listed repo defining the name wins); a repo without `links_to` links
+  nowhere. This replaces the removed workspace.json `dependencies` field.
+
+  ```yaml
+  repos:
+    - path: ~/src/liburing
+      links_to: [~/src/linux]     # liburing's calls may link into the kernel
+    - path: ~/src/linux           # no links_to: the kernel links nowhere
+  ```
 - ccls always writes its cache under the user cache directory, never a
   `.ccls-cache/` inside the repository.
 

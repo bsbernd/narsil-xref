@@ -91,7 +91,7 @@ pub fn extract_excerpts(
     }
 
     // Extract excerpts
-    ranges
+    let mut built: Vec<(usize, usize, Vec<usize>)> = ranges
         .into_iter()
         .map(|(start, end, matches)| {
             let (final_start, final_end) = if config.expand_to_scope {
@@ -118,6 +118,20 @@ pub fn extract_excerpts(
                 clamped_end = window_end;
             }
 
+            (clamped_start, clamped_end, matches)
+        })
+        .collect();
+
+    // Scope expansion settles every match line of one enclosing scope on the
+    // same lines. Merge the ranges that now share lines so the scope is
+    // printed once, with every match line marked.
+    if config.merge_overlapping {
+        built = merge_sharing_lines(built);
+    }
+
+    built
+        .into_iter()
+        .map(|(clamped_start, clamped_end, matches)| {
             let content = format_excerpt(
                 &lines[clamped_start..clamped_end],
                 clamped_start,
@@ -153,6 +167,33 @@ fn merge_ranges(mut ranges: Vec<(usize, usize, Vec<usize>)>) -> Vec<(usize, usiz
 
         // If ranges overlap or are adjacent, merge them
         if start <= last.1 + 1 {
+            last.1 = last.1.max(end);
+            last.2.extend(matches);
+        } else {
+            merged.push((start, end, matches));
+        }
+    }
+
+    merged
+}
+
+/// Merge ranges that share at least one line, combining their match lines.
+/// Adjacent ranges stay separate: two neighbouring scopes are two excerpts.
+fn merge_sharing_lines(
+    mut ranges: Vec<(usize, usize, Vec<usize>)>,
+) -> Vec<(usize, usize, Vec<usize>)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+
+    ranges.sort_by_key(|(start, _, _)| *start);
+
+    let mut merged = vec![ranges[0].clone()];
+
+    for (start, end, matches) in ranges.into_iter().skip(1) {
+        let last = merged.last_mut().unwrap();
+
+        if start < last.1 {
             last.1 = last.1.max(end);
             last.2.extend(matches);
         } else {
@@ -614,6 +655,39 @@ fn main() {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].0, 0);
         assert_eq!(merged[0].1, 10);
+    }
+
+    /// Two match lines inside one function expanded to the same scope and
+    /// came back as two identical excerpts, one marker each.
+    #[test]
+    fn matches_in_one_scope_yield_one_excerpt_with_every_marker() {
+        let mut source = String::from("fn target() {\n");
+        for i in 0..8 {
+            source.push_str(&format!("    let a{} = {};\n", i, i));
+        }
+        source.push_str("    first_marker();\n");
+        for i in 0..14 {
+            source.push_str(&format!("    let b{} = {};\n", i, i));
+        }
+        source.push_str("    second_marker();\n");
+        for i in 0..4 {
+            source.push_str(&format!("    let c{} = {};\n", i, i));
+        }
+        source.push_str("}\n");
+
+        // first_marker is line 10, second_marker line 25, the function 1-30.
+        // The default 5-line context keeps the two windows apart, so only
+        // the scope expansion puts them on the same lines.
+        let excerpts = extract_excerpts(&source, &[10, 25], &ExcerptConfig::default(), |line: usize| {
+            (1..=30).contains(&line).then_some((1, 30))
+        });
+
+        assert_eq!(excerpts.len(), 1, "{excerpts:?}");
+        assert_eq!(excerpts[0].start_line, 1);
+        assert_eq!(excerpts[0].end_line, 30);
+        assert_eq!(excerpts[0].content.matches('→').count(), 2);
+        assert!(excerpts[0].content.contains("first_marker"));
+        assert!(excerpts[0].content.contains("second_marker"));
     }
 
     #[test]

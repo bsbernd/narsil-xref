@@ -101,6 +101,17 @@ fn expose_rejection(expose: &[ExposeGroup], tool_name: &str) -> Option<String> {
     ))
 }
 
+/// The whole anyhow context chain on one line, outermost first. Display
+/// alone prints only the outermost context, which hides the root cause
+/// behind wrappers like "Failed to read file".
+fn render_error_chain(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .map(|cause| cause.to_string())
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 pub struct McpServer {
     engine: Arc<CodeIntelEngine>,
     tool_registry: ToolRegistry,
@@ -360,15 +371,23 @@ impl McpServer {
         )
     }
 
-    /// Render a tool error as a JSON-RPC error response. A repo whose index is
-    /// mid-update gets its own code, so a client can retry the request instead
-    /// of reporting a failure.
+    /// Render a tool failure as a result with `isError: true`, which is where
+    /// MCP clients look for a tool error message: a JSON-RPC protocol error on
+    /// tools/call makes clients discard the message and report a generic
+    /// failure. A repo whose index is mid-update keeps its own protocol code,
+    /// so a client can retry the request instead of reporting a failure.
     fn tool_error_response(id: Option<Value>, error: &anyhow::Error) -> JsonRpcResponse {
-        let code = match error.downcast_ref::<crate::index::IndexBusy>() {
-            Some(_) => crate::index::JSONRPC_INDEX_BUSY,
-            None => -32000,
-        };
-        JsonRpcResponse::error(id, code, &error.to_string())
+        let message = render_error_chain(error);
+        if error.downcast_ref::<crate::index::IndexBusy>().is_some() {
+            return JsonRpcResponse::error(id, crate::index::JSONRPC_INDEX_BUSY, &message);
+        }
+        JsonRpcResponse::success(
+            id,
+            json!({
+                "content": [{"type": "text", "text": message}],
+                "isError": true,
+            }),
+        )
     }
 
     async fn handle_tool_call(&self, id: Option<Value>, params: Value) -> JsonRpcResponse {
@@ -615,8 +634,28 @@ mod tests {
             error.message
         );
 
+        // A plain tool failure is a result with isError, not a protocol
+        // error: clients discard protocol-error messages on tools/call.
         let other = McpServer::tool_error_response(Some(json!(1)), &anyhow::anyhow!("boom"));
-        assert_eq!(other.error.expect("still an error").code, -32000);
+        assert!(other.error.is_none());
+        let result = other.result.expect("isError result");
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(result["content"][0]["text"], json!("boom"));
+    }
+
+    /// An error wrapped in .context() renders the wrapper and the root cause
+    /// in the one message the client shows.
+    #[test]
+    fn tool_error_message_includes_the_full_context_chain() {
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "src/x.rs: No such file");
+        let error = anyhow::Error::new(io).context("Failed to read file");
+        let response = McpServer::tool_error_response(Some(json!(1)), &error);
+        assert!(response.error.is_none());
+        let result = response.result.expect("isError result");
+        assert_eq!(result["isError"], json!(true));
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        assert!(text.contains("Failed to read file"), "outer context: {text}");
+        assert!(text.contains("src/x.rs"), "root cause: {text}");
     }
 
     /// Test prompts/list returns both prompts

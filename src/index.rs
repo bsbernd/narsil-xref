@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use dashmap::DashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -15,7 +15,11 @@ use tracing::{debug, info, warn};
 
 use crate::cache::query_cache::{QueryCache, QueryCacheKey, QueryCacheStats, SearchOptions};
 use crate::cache::{AnalysisCache, AnalysisCacheKey, CacheStats};
-use crate::callgraph::{CallEdge, CallGraph, CallType};
+use crate::callgraph::{
+    bare_name_of, classify_edge, endpoint_id, BoundaryVerdict, CallEdge, CallGraph, CallType,
+    DropCounts, RepoRole, ResolutionKind, ResolvedTarget, SymbolLocation, SyscallBoundary,
+    SyscallEdge, WorkspaceCallGraph,
+};
 use crate::cfg;
 use crate::dfg;
 use crate::embeddings::EmbeddingEngine;
@@ -25,10 +29,11 @@ use crate::lsp::{LspConfig, LspManager};
 use crate::metrics::{spawn_flush_task, MemoryReport, Metrics, DEFAULT_FLUSH_INTERVAL};
 use crate::parser::LanguageParser;
 use crate::persist::{IndexStore, PersistedIndex};
-use crate::response_budget;
+use crate::response_budget::{self, ListWindow};
 use crate::search::{build_file_doc, ConcurrentSearchIndex, SearchDocument};
 use crate::streaming::StreamingConfig;
 use crate::symbols::{SourceLine, SourceSet, Symbol, SymbolKind};
+use crate::syscall::{syscall_body_of, syscall_define_name};
 
 /// Metadata about an indexed repository
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +226,8 @@ struct CompiledRepoSettings {
     index_filter: Vec<ScopeRule>,
     /// Effective `--lsp-scope` rules for this repo (empty = whole repo).
     lsp_scope: Vec<ScopeRule>,
+    /// Canonical keys of the repos this repo's calls may link into.
+    links_to: Vec<String>,
     /// Per-repo gtags enable override (`gtags: { enabled }`). None = global intent.
     gtags_enabled: Option<bool>,
     /// Per-repo gtags auto-generate override (`gtags: { generate }`). None = global flag.
@@ -492,6 +499,158 @@ impl IndexUpdateLeases {
     }
 }
 
+/// Workspace federation settings from `.narsil/workspace.json` (optional).
+/// A missing or unparseable file means no manifest: every field defaults.
+#[derive(Deserialize)]
+pub struct WorkspaceManifest {
+    /// Repo key -> role; a repo absent from the map is userspace.
+    #[serde(default)]
+    pub roles: HashMap<String, RepoRole>,
+    /// UAPI header -> kernel handlers for IORING_OP_URING_CMD submissions.
+    #[serde(default)]
+    pub uring_cmd_handlers: HashMap<String, Vec<String>>,
+}
+
+/// The default carries the built-in handler table: a missing manifest must
+/// still link URING_CMD submissions, so load_workspace_manifest's early
+/// returns need no special case.
+impl Default for WorkspaceManifest {
+    fn default() -> Self {
+        Self {
+            roles: HashMap::new(),
+            uring_cmd_handlers: CallGraph::URING_CMD_HANDLERS
+                .iter()
+                .map(|(header, handlers)| {
+                    (
+                        header.to_string(),
+                        handlers.iter().map(|handler| handler.to_string()).collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+/// On-disk manifest shape with role values left untyped, so one value outside
+/// "kernel"/"userspace" is logged and skipped per entry instead of failing
+/// the whole file.
+#[derive(Deserialize, Default)]
+struct RawWorkspaceManifest {
+    #[serde(default)]
+    roles: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    uring_cmd_handlers: HashMap<String, Vec<String>>,
+}
+
+/// One `SYSCALL_DEFINEn`/`COMPAT_SYSCALL_DEFINEn` definition site found by
+/// walking a repo's C sources. `index_syscall_definitions` binds each site to
+/// the CallGraph node ordinary indexing synthesised for it, and role inference
+/// reads a nonempty site list as a kernel signal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyscallDefineSite {
+    /// Syscall name, the macro's first argument (`io_uring_enter`).
+    pub name: String,
+    /// Repo-relative file holding the macro call (`io_uring/io_uring.c`).
+    pub file: String,
+    /// Macro call line, 1-based.
+    pub line: usize,
+}
+
+/// The fingerprint a repo's cached SYSCALL_DEFINE sites are validated against:
+/// the tuple `fingerprint_matches` compares — git HEAD hash, compile_commands
+/// hash, index-options hash, index logic version.
+type SyscallSitesFingerprint = (Option<String>, Option<String>, String, u32);
+
+/// Userspace directories inside a kernel repo: their nodes federate as
+/// userspace (effective_role below), so the walk never enters them from kernel
+/// code.
+const KERNEL_USERSPACE_DIRS: [&str; 2] = ["tools/", "samples/"];
+
+/// Whether `loc` sits under a KERNEL_USERSPACE_DIRS prefix (repo-relative).
+fn in_kernel_userspace_dir(loc: &SymbolLocation) -> bool {
+    KERNEL_USERSPACE_DIRS
+        .iter()
+        .any(|dir| loc.file_path.starts_with(dir))
+}
+
+/// Effective role of a caller node, not just of its repo: code under
+/// KERNEL_USERSPACE_DIRS inside a kernel repo is userspace and federates as a
+/// userspace source. Without this, selftest calls under tools/ into a
+/// userspace library would count as forbidden kernel-to-userspace and never
+/// link.
+fn effective_role(repo_role: RepoRole, loc: &SymbolLocation) -> RepoRole {
+    if repo_role == RepoRole::Kernel && in_kernel_userspace_dir(loc) {
+        RepoRole::Userspace
+    } else {
+        repo_role
+    }
+}
+
+/// The direction a workspace walk steps from the current node: toward its
+/// callees or toward its callers. Both steps classify the boundary verdict on
+/// the call direction, so the callers step argues the verdict with the
+/// successor as the caller.
+#[derive(Clone, Copy)]
+enum WalkStep {
+    Callees,
+    Callers,
+}
+
+/// The kind of edge a workspace walk step traversed. A hit's tag cannot be
+/// recovered from its location alone — a kernel repo holds userspace code
+/// under tools/ and samples/, so repo names would mislabel those rows — so
+/// the private walk carries the kind and the public structured methods map
+/// the hits back to their location-only tuples.
+#[derive(Clone, Copy)]
+enum WalkEdgeKind {
+    Intra,
+    KernelIntra,
+    CrossRepo(ResolutionKind),
+    SyscallGateway,
+}
+
+type WorkspaceHit = (SymbolLocation, usize, WalkEdgeKind);
+type WorkspacePathHop = (SymbolLocation, Option<WalkEdgeKind>);
+
+struct WorkspaceListArgs<'a> {
+    repo: &'a str,
+    function: &'a str,
+    transitive: bool,
+    max_depth: usize,
+    exclude_tests: Option<bool>,
+    window: ListWindow,
+    step: WalkStep,
+    analysis_type: &'static str,
+    noun: &'static str,
+    tool: &'static str,
+    title: String,
+}
+
+impl WorkspaceListArgs<'_> {
+    fn effective_depth(&self) -> usize {
+        if self.transitive {
+            self.max_depth
+        } else {
+            1
+        }
+    }
+
+    fn exclude_tests(&self) -> bool {
+        self.exclude_tests.unwrap_or(false)
+    }
+}
+
+/// The intra-repo edge kind for a call whose calling side has `caller_role`:
+/// an edge out of real kernel code renders [kernel intra], any other intra
+/// edge [intra].
+fn intra_edge_kind(caller_role: RepoRole) -> WalkEdgeKind {
+    if caller_role == RepoRole::Kernel {
+        WalkEdgeKind::KernelIntra
+    } else {
+        WalkEdgeKind::Intra
+    }
+}
+
 /// The main code intelligence engine
 pub struct CodeIntelEngine {
     /// Base path for index storage (stored for potential future use)
@@ -513,6 +672,23 @@ pub struct CodeIntelEngine {
     git_repos: DashMap<String, GitRepo>,
     /// Call graphs per repository (when call_graph is enabled)
     call_graphs: DashMap<String, CallGraph>,
+    /// Federated cross-repo call graph derived from the per-repo graphs,
+    /// rebuilt after initial indexing and after any repo rebuild. Queries load
+    /// it wait-free while a rebuild stores a fresh snapshot.
+    workspace_graph: arc_swap::ArcSwap<WorkspaceCallGraph>,
+    /// The userspace<->kernel syscall boundary derived from the per-repo
+    /// graphs, stored by the same rebuild as the workspace graph.
+    syscall_boundary: arc_swap::ArcSwap<SyscallBoundary>,
+    /// Repos already warned that inline-asm syscall traps are not detectable,
+    /// so that warning fires once per repo, not once per rebuild.
+    inline_asm_trap_warned: dashmap::DashSet<String>,
+    /// URING_CMD handler names already warned as unresolvable, so that warning
+    /// fires once per name, not once per rebuild.
+    uring_cmd_handler_warned: dashmap::DashSet<String>,
+    /// Cached `find_syscall_define_sites` results per repo, validated against
+    /// the repo fingerprint so a workspace rebuild re-walks only a changed
+    /// repo.
+    syscall_define_sites_cache: DashMap<String, (SyscallSitesFingerprint, Vec<SyscallDefineSite>)>,
     /// Semantic search index
     search_index: Arc<ConcurrentSearchIndex>,
     /// Embedding engine for semantic similarity (TF-IDF)
@@ -739,6 +915,19 @@ impl CodeIntelEngine {
                 gtags_enabled: entry.gtags.as_ref().and_then(|g| g.enabled),
                 gtags_generate: entry.gtags.as_ref().and_then(|g| g.generate),
                 compile_commands_min_coverage_pct: entry.compile_commands_min_coverage_pct,
+                links_to: entry
+                    .links_to
+                    .iter()
+                    .filter_map(|path| {
+                        match expand_path(Path::new(path)).and_then(|p| canonical_repo_key(&p)) {
+                            Ok(key) => Some(key),
+                            Err(e) => {
+                                warn!("links_to path {:?} ignored: {}", path, e);
+                                None
+                            }
+                        }
+                    })
+                    .collect(),
             };
         let mut repo_settings: std::collections::HashMap<String, CompiledRepoSettings> =
             std::collections::HashMap::new();
@@ -751,6 +940,22 @@ impl CodeIntelEngine {
                 }
             };
             repo_settings.insert(key, compile_entry(entry));
+        }
+        // A links_to key outside the indexed repos can never resolve; drop it
+        // naming both repos so the typo does not pass silent.
+        let configured_keys: std::collections::HashSet<String> = expanded_repos
+            .iter()
+            .filter_map(|path| canonical_repo_key(path).ok())
+            .collect();
+        for (key, compiled) in repo_settings.iter_mut() {
+            compiled.links_to.retain(|link| {
+                if configured_keys.contains(link) {
+                    true
+                } else {
+                    warn!("repo {}: links_to repo {} is not a configured repo", key, link);
+                    false
+                }
+            });
         }
         let unlisted_repo_settings = compile_entry(&options.unlisted_repo_settings);
 
@@ -769,6 +974,11 @@ impl CodeIntelEngine {
             parser: Arc::new(LanguageParser::new()?),
             git_repos: DashMap::new(),
             call_graphs: DashMap::new(),
+            workspace_graph: arc_swap::ArcSwap::new(Arc::new(WorkspaceCallGraph::default())),
+            syscall_boundary: arc_swap::ArcSwap::new(Arc::new(SyscallBoundary::default())),
+            inline_asm_trap_warned: dashmap::DashSet::new(),
+            uring_cmd_handler_warned: dashmap::DashSet::new(),
+            syscall_define_sites_cache: DashMap::new(),
             search_index: Arc::new(ConcurrentSearchIndex::new()),
             embedding_engine: Arc::new(EmbeddingEngine::new(options.embedding_dim)),
             options: options.clone(),
@@ -1106,6 +1316,9 @@ impl CodeIntelEngine {
             }
         }
 
+        // All repos are indexed; build the derived cross-repo federation
+        // before the engine reports itself ready for queries.
+        self.rebuild_workspace_call_graph();
         self.initialization_complete.store(true, Ordering::Release);
         info!("Background initialization complete");
         // The initial build's transient buffers (parse trees, cleared content
@@ -1119,6 +1332,1164 @@ impl CodeIntelEngine {
         self.metrics.set_memory_report(memory);
 
         Ok(())
+    }
+
+    /// Load `.narsil/workspace.json` from the process working directory, the
+    /// same convention as the `.narsil.yaml` project config. A missing file
+    /// means no manifest; read and parse failures are logged and yield an
+    /// empty manifest. Role values outside "kernel"/"userspace" are logged
+    /// and skipped per entry, never silent.
+    pub fn load_workspace_manifest(&self) -> WorkspaceManifest {
+        let path = PathBuf::from(".narsil/workspace.json");
+        if !path.exists() {
+            return WorkspaceManifest::default();
+        }
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(e) => {
+                warn!(
+                    "Failed to read workspace manifest {}: {}",
+                    path.display(),
+                    e
+                );
+                return WorkspaceManifest::default();
+            }
+        };
+        let raw: RawWorkspaceManifest = match serde_json::from_str(&contents) {
+            Ok(raw) => raw,
+            Err(e) => {
+                warn!(
+                    "Failed to parse workspace manifest {}: {}",
+                    path.display(),
+                    e
+                );
+                return WorkspaceManifest::default();
+            }
+        };
+        let mut manifest = WorkspaceManifest::default();
+        // A user row replaces the whole built-in list on the same header key.
+        for (header, handlers) in raw.uring_cmd_handlers {
+            manifest.uring_cmd_handlers.insert(header, handlers);
+        }
+        for (repo, value) in raw.roles {
+            match serde_json::from_value::<RepoRole>(value) {
+                Ok(role) => {
+                    manifest.roles.insert(repo, role);
+                }
+                Err(e) => warn!(
+                    "workspace manifest {}: ignoring role for repo {}: {}",
+                    path.display(),
+                    repo,
+                    e
+                ),
+            }
+        }
+        manifest
+    }
+
+    /// Every `SYSCALL_DEFINEn`/`COMPAT_SYSCALL_DEFINEn` definition site in
+    /// `repo` — the canonical repo path, the same key `call_graphs` uses —
+    /// sorted by (file, line). Recognition is the `syscall_define_name` +
+    /// `syscall_body_of` pair `try_extract_function` and
+    /// `collect_syscall_symbols` use, so a bare macro use with no body is not
+    /// a site. Results are cached under the repo fingerprint (the tuple
+    /// `fingerprint_matches` compares), so a repeat call re-walks only a
+    /// changed repo; with neither a git HEAD nor a compile_commands.json the
+    /// cache is invalid and the repo is always walked.
+    pub fn find_syscall_define_sites(&self, repo: &str) -> Vec<SyscallDefineSite> {
+        let repo_path = Path::new(repo);
+        let head_hash = self.git_head_hash(repo_path);
+        let cdb_hash = self.compile_commands_hash(repo_path);
+        // With neither a git HEAD nor a compile_commands.json there is no
+        // fingerprint to prove freshness, so the cache is invalid and the repo
+        // is always walked — the same rule fingerprint_matches applies.
+        let cache_valid = head_hash.is_some() || cdb_hash.is_some();
+        let fingerprint = (
+            head_hash,
+            cdb_hash,
+            self.index_options_hash(repo, repo_path),
+            crate::persist::INDEX_LOGIC_VERSION,
+        );
+        if cache_valid {
+            if let Some(cached) = self.syscall_define_sites_cache.get(repo) {
+                let (cached_fingerprint, cached_sites) = cached.value();
+                if *cached_fingerprint == fingerprint {
+                    return cached_sites.clone();
+                }
+            }
+        }
+        let walker = ignore::WalkBuilder::new(repo_path)
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(false)
+            .build();
+
+        let mut sites = Vec::new();
+        for entry in walker.filter_map(|e| e.ok()) {
+            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let path = entry.path();
+            if is_merge_conflict_artifact(path) {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            // is_c_source_ext also accepts "S"/"s" for the compile_commands
+            // filter, but parse_to_tree has no assembly grammar: without this
+            // exclusion every assembly file would fail to parse and warn.
+            if !is_c_source_ext(ext) || matches!(ext, "S" | "s") {
+                continue;
+            }
+            let content = match std::fs::read_to_string(path) {
+                Ok(content) => content,
+                Err(e) => {
+                    warn!(
+                        "Failed to read {} scanning for SYSCALL_DEFINE sites: {}",
+                        path.display(),
+                        e
+                    );
+                    continue;
+                }
+            };
+
+            // A file without SYSCALL_DEFINE in its text cannot contain a
+            // SYSCALL_DEFINE call expression, so the skipped parse loses no site.
+            if !content.contains("SYSCALL_DEFINE") {
+                continue;
+            }
+            let tree = match self.parser.parse_to_tree(path, &content) {
+                Ok(tree) => tree,
+                Err(e) => {
+                    warn!(
+                        "Failed to parse {} scanning for SYSCALL_DEFINE sites: {}",
+                        path.display(),
+                        e
+                    );
+                    continue;
+                }
+            };
+            let file = path
+                .strip_prefix(repo_path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned();
+            let source = content.as_bytes();
+            let mut stack = vec![tree.root_node()];
+            while let Some(node) = stack.pop() {
+                if node.kind() == "call_expression" {
+                    if let (Some(name), Some(_body)) =
+                        (syscall_define_name(node, source), syscall_body_of(node))
+                    {
+                        sites.push(SyscallDefineSite {
+                            name,
+                            file: file.clone(),
+                            line: node.start_position().row + 1,
+                        });
+                    }
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+        }
+        sites.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+        self.syscall_define_sites_cache
+            .insert(repo.to_string(), (fingerprint, sites.clone()));
+        sites
+    }
+
+    /// Whether every named file exists at the root of `repo`, the canonical
+    /// repo path. Role inference reads Kbuild, Kconfig and MAINTAINERS all
+    /// present as a kernel signal.
+    pub fn has_root_files(&self, repo: &str, names: &[&str]) -> bool {
+        names
+            .iter()
+            .all(|name| Path::new(repo).join(name).is_file())
+    }
+
+    /// Role of `repo` when the workspace manifest omits it. Two signals,
+    /// either one sufficient for Kernel: any SYSCALL_DEFINE site in the
+    /// repo's C sources, or Kbuild, Kconfig and MAINTAINERS all present at
+    /// the repo root. Otherwise Userspace.
+    pub fn infer_repo_role(&self, repo: &str) -> RepoRole {
+        if !self.find_syscall_define_sites(repo).is_empty() {
+            return RepoRole::Kernel;
+        }
+        if self.has_root_files(repo, &["Kbuild", "Kconfig", "MAINTAINERS"]) {
+            return RepoRole::Kernel;
+        }
+        RepoRole::Userspace
+    }
+
+    /// Role of every repo with a built call graph: the manifest `roles` entry
+    /// when present, else inference. Manifest keys outside the indexed repos
+    /// are logged and ignored; a known repo without a built graph is logged
+    /// and skipped until it has one. Inference walks the repo's files, so only
+    /// repos with a built graph are visited.
+    pub fn resolve_roles(&self) -> HashMap<String, RepoRole> {
+        let manifest = self.load_workspace_manifest();
+        for repo in manifest.roles.keys() {
+            if !self.repos.contains_key(repo) {
+                warn!(
+                    "workspace manifest: ignoring role for unknown repo {}",
+                    repo
+                );
+            } else if !self.call_graphs.contains_key(repo) {
+                warn!(
+                    "workspace manifest: repo {} has a role but no built call graph yet, skipped",
+                    repo
+                );
+            }
+        }
+        let repos: Vec<String> = self
+            .call_graphs
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut roles = HashMap::new();
+        for repo in repos {
+            let role = match manifest.roles.get(&repo).copied() {
+                Some(role) => role,
+                None => self.infer_repo_role(&repo),
+            };
+            roles.insert(repo, role);
+        }
+        roles
+    }
+
+    /// Split `roles` into (kernel repos, userspace repos), both sorted. A repo
+    /// without a built call graph is logged and skipped. Only a built graph
+    /// supplies definitions, edges or syscall sites to federate.
+    pub fn partition_by_role(
+        &self,
+        roles: &HashMap<String, RepoRole>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut kernel_repos = Vec::new();
+        let mut userspace_repos = Vec::new();
+        for (repo, role) in roles {
+            if !self.call_graphs.contains_key(repo) {
+                warn!(
+                    "workspace roles: repo {} has no built call graph, skipped",
+                    repo
+                );
+                continue;
+            }
+            match role {
+                RepoRole::Kernel => kernel_repos.push(repo.clone()),
+                RepoRole::Userspace => userspace_repos.push(repo.clone()),
+            }
+        }
+        kernel_repos.sort();
+        userspace_repos.sort();
+        (kernel_repos, userspace_repos)
+    }
+
+    /// Rebuild the workspace federation from the current per-repo call_graphs.
+    /// Called after initial indexing and after any single repo rebuilds. First
+    /// cut: rebuild the whole federation on any repo change; a per-repo
+    /// targeted refresh comes later. Implements passes 1-3 and the syscall
+    /// boundary: the definition index, the cross-repo links, the kernel entry
+    /// table and the userspace trap sites (read from the raw sites each
+    /// repo's call-graph walk collected), and the drop counts for the edges
+    /// that must not link. Sync and walks files through
+    /// resolve_roles/inference, so it blocks the calling executor thread; the
+    /// find_syscall_define_sites fingerprint cache limits that walk to
+    /// changed repos.
+    fn rebuild_workspace_call_graph(&self) {
+        // Read the compiled map directly: repo_settings_entry() falls back to
+        // the main repo for worktrees, which would give a worktree its main
+        // repo's links.
+        let dep_order: HashMap<String, Vec<String>> = self
+            .repo_settings
+            .iter()
+            .map(|(key, compiled)| (key.clone(), compiled.links_to.clone()))
+            .collect();
+        let mut ws = WorkspaceCallGraph {
+            roles: self.resolve_roles(),
+            dep_order,
+            ..Default::default()
+        };
+        let (kernel_repos, userspace_repos) = self.partition_by_role(&ws.roles);
+
+        // Pass 1: global definition index, USERSPACE ONLY. A kernel repo
+        // contributes no targets, not even its tools/ nodes — selftest names
+        // (reader, writer, main) would only add ambiguity.
+        for repo in &userspace_repos {
+            let Some(g) = self.call_graphs.get(repo) else {
+                continue;
+            };
+            for (bare, loc) in g.iter_definitions(repo) {
+                ws.defs.entry(bare).or_default().push(loc);
+            }
+        }
+
+        // Pass 2: promote external leaves to CrossRepoEdge. Sources: every
+        // userspace repo plus the KERNEL_USERSPACE_DIRS nodes of a kernel repo
+        // (effective_role); real kernel nodes are never sources.
+        for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
+            let Some(g) = self.call_graphs.get(repo) else {
+                continue;
+            };
+            for (_, caller_loc) in g.iter_definitions(repo) {
+                let from_role = effective_role(ws.role_of(repo), &caller_loc);
+                if from_role == RepoRole::Kernel {
+                    continue;
+                }
+                for edge in g.get_callees(&caller_loc.key) {
+                    if g.contains_node(&edge.target) {
+                        continue; // intra-repo, already resolved
+                    }
+                    let Some(to) = ws.resolve_external(repo, bare_name_of(&edge.target)) else {
+                        continue;
+                    };
+                    match classify_edge(from_role, ws.role_of(&to.loc.repo)) {
+                        BoundaryVerdict::Allow => {
+                            ws.record_cross_repo(&caller_loc, &to, &edge)
+                        }
+                        _ => unreachable!(
+                            "resolve_external only returns userspace-repo targets and sources are effective-userspace"
+                        ),
+                    }
+                }
+            }
+        }
+
+        // Syscall boundary: the kernel entry table, per kernel repo so a
+        // worktree cannot shadow the main repo, then the userspace trap
+        // sites read from the raw sites each repo's call-graph walk collected.
+        let mut boundary = SyscallBoundary::default();
+        for kernel_repo in &kernel_repos {
+            boundary.entries.insert(
+                kernel_repo.clone(),
+                self.index_syscall_definitions(kernel_repo),
+            );
+        }
+        for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
+            let (sites, not_literal) = self.detect_syscall_sites(repo);
+            ws.dropped.trap_number_not_literal += not_literal;
+            for mut syscall_edge in sites {
+                if effective_role(ws.role_of(repo), &syscall_edge.from) == RepoRole::Kernel {
+                    continue;
+                }
+                // A kernel repo's own tools/ selftests trap into their own
+                // kernel; any other repo reaches only a kernel repo its
+                // links_to lists, first match wins.
+                syscall_edge.to = if let Some(own_entries) = boundary.entries.get(repo) {
+                    own_entries.get(&syscall_edge.syscall).cloned()
+                } else {
+                    ws.dep_order.get(repo).and_then(|links| {
+                        links.iter().find_map(|link| {
+                            boundary
+                                .entries
+                                .get(link)
+                                .and_then(|entries| entries.get(&syscall_edge.syscall).cloned())
+                        })
+                    })
+                };
+                boundary
+                    .sites
+                    .entry(endpoint_id(&syscall_edge.from.repo, &syscall_edge.from.key))
+                    .or_default()
+                    .push(syscall_edge.clone());
+                if let Some(to) = &syscall_edge.to {
+                    // Reverse index: kernel entry -> its userspace callers.
+                    boundary
+                        .callers
+                        .entry(endpoint_id(&to.repo, &to.key))
+                        .or_default()
+                        .push(syscall_edge);
+                }
+            }
+        }
+
+        // URING_CMD submissions: liburing hides the trap behind plain
+        // functions, so the syscall walk never sees them. Join each recorded
+        // site to the kernel handlers its file's includes name; with no
+        // kernel-role repo indexed there is nothing to join, silently.
+        if !kernel_repos.is_empty() {
+            let handler_table = self.load_workspace_manifest().uring_cmd_handlers;
+            for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
+                let Some(g) = self.call_graphs.get(repo) else {
+                    continue;
+                };
+                for (call_file, raw) in g.raw_uring_cmd_files() {
+                    // The first mapped include names the handler list; a file
+                    // with no mapped include yields no edge and no count.
+                    let Some(handlers) = raw
+                        .includes
+                        .iter()
+                        .find_map(|include| handler_table.get(include))
+                    else {
+                        continue;
+                    };
+                    for handler in handlers {
+                        // The first linked kernel repo defining the handler
+                        // wins; an unlisted kernel repo never receives the edge.
+                        let mut targets = Vec::new();
+                        if let Some(links) = ws.dep_order.get(repo) {
+                            for link in links {
+                                if ws.role_of(link) != RepoRole::Kernel {
+                                    continue;
+                                }
+                                let Some(kernel_graph) = self.call_graphs.get(link) else {
+                                    continue;
+                                };
+                                for key in kernel_graph.lookup_by_name(handler) {
+                                    targets.push(kernel_graph.location_of(link, &key));
+                                }
+                                if !targets.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                        for site in &raw.sites {
+                            // The walk recorded the site only under an existing
+                            // caller node; skip defensively when the graph changed.
+                            if !g.contains_node(&site.caller_key) {
+                                continue;
+                            }
+                            let from = g.location_of(repo, &site.caller_key);
+                            if effective_role(ws.role_of(repo), &from) == RepoRole::Kernel {
+                                continue;
+                            }
+                            match targets.len() {
+                                1 => ws.record_cross_repo(
+                                    &from,
+                                    &ResolvedTarget {
+                                        loc: targets[0].clone(),
+                                        kind: ResolutionKind::UringCmd,
+                                    },
+                                    &CallEdge {
+                                        target: handler.clone(),
+                                        file_path: call_file.clone(),
+                                        line: site.call_line,
+                                        column: 0,
+                                        call_type: CallType::Direct,
+                                        scope_hint: None,
+                                        confirmed_by: SourceSet::TREE_SITTER,
+                                        line_conflicts: Vec::new(),
+                                    },
+                                ),
+                                0 => {
+                                    if self.uring_cmd_handler_warned.insert(handler.clone()) {
+                                        warn!(
+                                            "workspace: URING_CMD handler {} named in {} has no definition in a linked kernel repo",
+                                            handler, call_file
+                                        );
+                                    }
+                                    ws.dropped.uring_cmd_handler_unresolved += 1;
+                                }
+                                _ => {
+                                    if self.uring_cmd_handler_warned.insert(handler.clone()) {
+                                        warn!(
+                                            "workspace: URING_CMD handler {} named in {} is ambiguous: {} kernel definitions",
+                                            handler, call_file, targets.len()
+                                        );
+                                    }
+                                    ws.dropped.uring_cmd_handler_unresolved += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 3: count the boundary attempts that must not link. Runs after
+        // the boundary exists, so syscall_only counts against the boundary
+        // names, never against the kernel's whole symbol table. Sources are
+        // the same nodes as pass 2 (effective_role).
+        for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
+            let Some(g) = self.call_graphs.get(repo) else {
+                continue;
+            };
+            for (_, caller_loc) in g.iter_definitions(repo) {
+                if effective_role(ws.role_of(repo), &caller_loc) == RepoRole::Kernel {
+                    continue;
+                }
+                for edge in g.get_callees(&caller_loc.key) {
+                    if g.contains_node(&edge.target) {
+                        continue;
+                    }
+                    let bare = bare_name_of(&edge.target);
+                    if ws.resolve_external(repo, bare).is_some() {
+                        continue; // linked in pass 2
+                    }
+                    if ws.defs.contains_key(bare) {
+                        ws.dropped.not_listed += 1;
+                        continue;
+                    }
+                    if boundary.entries.values().any(|entries| entries.contains_key(bare)) {
+                        // userspace named a syscall without the gateway
+                        ws.dropped.syscall_only += 1;
+                    }
+                }
+            }
+        }
+        // Real kernel nodes only: a kernel node naming a symbol some
+        // userspace repo defines is a forbidden kernel->userspace edge.
+        for repo in &kernel_repos {
+            let Some(g) = self.call_graphs.get(repo) else {
+                continue;
+            };
+            for (_, caller_loc) in g.iter_definitions(repo) {
+                if in_kernel_userspace_dir(&caller_loc) {
+                    continue; // userspace code, counted above
+                }
+                for edge in g.get_callees(&caller_loc.key) {
+                    if g.contains_node(&edge.target) {
+                        continue;
+                    }
+                    if ws.defs.contains_key(bare_name_of(&edge.target)) {
+                        ws.dropped.kernel_to_user += 1;
+                    }
+                }
+            }
+        }
+
+        self.workspace_graph.store(Arc::new(ws));
+        self.syscall_boundary.store(Arc::new(boundary));
+    }
+
+    /// Bind each SYSCALL_DEFINE site of a kernel repo to the call-graph node
+    /// ordinary indexing synthesised for it, keyed by syscall name. A site
+    /// whose node is absent is skipped and counted in a warning, never silent.
+    fn index_syscall_definitions(&self, kernel_repo: &str) -> HashMap<String, SymbolLocation> {
+        let sites = self.find_syscall_define_sites(kernel_repo);
+        let mut entries = HashMap::new();
+        let Some(g) = self.call_graphs.get(kernel_repo) else {
+            return entries;
+        };
+        let mut skipped = 0usize;
+        for site in sites {
+            let key = CallGraph::qualified_key(&site.file, &site.name);
+            if g.contains_node(&key) {
+                entries.insert(site.name, g.location_of(kernel_repo, &key));
+            } else {
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            warn!(
+                "repo {}: {} SYSCALL_DEFINE sites matched no call-graph node, left out of the syscall boundary",
+                kernel_repo, skipped
+            );
+        }
+        entries
+    }
+
+    /// The syscall sites of one repo, wrapped from the raw sites its
+    /// call-graph walk collected, plus the count of trap-wrapper calls whose
+    /// number was not a __NR_*/SYS_* literal. A repo without a built call
+    /// graph yields no sites. Inline-asm traps are not call expressions, so
+    /// they are absent from the list; that gap is warned once per repo.
+    fn detect_syscall_sites(&self, repo: &str) -> (Vec<SyscallEdge>, usize) {
+        let Some(g) = self.call_graphs.get(repo) else {
+            return (Vec::new(), 0);
+        };
+        if self.inline_asm_trap_warned.insert(repo.to_string()) {
+            warn!(
+                "repo {}: inline-asm syscall traps are not detectable from call expressions, so the syscall site list may be incomplete",
+                repo
+            );
+        }
+        let mut edges = Vec::new();
+        let mut not_literal = 0usize;
+        for (call_file, sites) in g.raw_syscall_sites() {
+            for site in sites {
+                let (syscall, number_symbol) = match (&site.syscall, &site.number_symbol) {
+                    (Some(syscall), Some(number_symbol)) => (syscall, number_symbol),
+                    _ => {
+                        not_literal += 1;
+                        continue;
+                    }
+                };
+                // The walk recorded the site only under an existing caller
+                // node; skip defensively when the graph changed since.
+                if !g.contains_node(&site.caller_key) {
+                    continue;
+                }
+                edges.push(SyscallEdge {
+                    from: g.location_of(repo, &site.caller_key),
+                    syscall: syscall.clone(),
+                    number_symbol: number_symbol.clone(),
+                    to: None,
+                    call_file: call_file.clone(),
+                    call_line: site.call_line,
+                });
+            }
+        }
+        (edges, not_literal)
+    }
+
+    /// Every definition of `function` in `repo`'s graph, as locations. A bare
+    /// name seeds a walk from all its definitions, the same answer the
+    /// per-repo queries give; no match, or no graph for the repo, is an error
+    /// naming both.
+    fn resolve_start(&self, repo: &str, function: &str) -> Result<Vec<SymbolLocation>> {
+        let graph = self.call_graphs.get(repo).ok_or_else(|| {
+            anyhow!(
+                "Call graph not found for '{}'. Is --call-graph enabled?",
+                repo
+            )
+        })?;
+        let keys = graph.keys_for_query(function);
+        if keys.is_empty() {
+            return Err(anyhow!(
+                "function '{}' has no definition in repo '{}'",
+                function,
+                repo
+            ));
+        }
+        Ok(keys
+            .iter()
+            .map(|key| graph.location_of(repo, key))
+            .collect())
+    }
+
+    /// Successors of `loc` for one walk step, each with the kind of edge that
+    /// reaches it, with the boundary policy applied and every refused edge
+    /// counted into `walk_stats`. Callees reads the per-repo calls, the
+    /// outbound cross-repo edges and the syscall sites; callers reads the
+    /// called_by mirror, the inbound edges and the reverse syscall index,
+    /// whose gateway reversal enqueues the trap site's caller.
+    fn workspace_successors(
+        &self,
+        ws: &WorkspaceCallGraph,
+        boundary: &SyscallBoundary,
+        loc: &SymbolLocation,
+        step: WalkStep,
+        walk_stats: &mut DropCounts,
+    ) -> Vec<(SymbolLocation, WalkEdgeKind)> {
+        let loc_role = effective_role(ws.role_of(&loc.repo), loc);
+        let endpoint = endpoint_id(&loc.repo, &loc.key);
+        let mut successors = Vec::new();
+        if let Some(graph) = self.call_graphs.get(&loc.repo) {
+            let edges = match step {
+                WalkStep::Callees => graph.get_callees(&loc.key),
+                WalkStep::Callers => graph.get_callers(&loc.key),
+            };
+            for edge in edges {
+                // An unresolved external call is a bare-name target, not a node.
+                if !graph.contains_node(&edge.target) {
+                    continue;
+                }
+                let candidate = graph.location_of(&loc.repo, &edge.target);
+                match step {
+                    WalkStep::Callees => {
+                        if loc_role == RepoRole::Kernel && in_kernel_userspace_dir(&candidate) {
+                            walk_stats.kernel_to_user += 1;
+                            continue;
+                        }
+                        successors.push((candidate, intra_edge_kind(loc_role)));
+                    }
+                    WalkStep::Callers => {
+                        // The call runs candidate -> loc, so the verdict argues
+                        // the candidate as the caller, not the traversal order.
+                        let caller_role = effective_role(ws.role_of(&candidate.repo), &candidate);
+                        match classify_edge(caller_role, loc_role) {
+                            BoundaryVerdict::Allow => {
+                                successors.push((candidate, intra_edge_kind(caller_role)))
+                            }
+                            BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
+                            BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
+                        }
+                    }
+                }
+            }
+        }
+        match step {
+            WalkStep::Callees => {
+                if let Some(edges) = ws.outbound.get(&endpoint) {
+                    for edge in edges.value() {
+                        match classify_edge(loc_role, ws.role_of(&edge.to.repo)) {
+                            BoundaryVerdict::Allow => successors
+                                .push((edge.to.clone(), WalkEdgeKind::CrossRepo(edge.resolved_by))),
+                            // A URING_CMD handler edge is the permitted
+                            // userspace->kernel crossing for opcode
+                            // submissions, like the syscall gateway.
+                            BoundaryVerdict::SyscallOnly
+                                if edge.resolved_by == ResolutionKind::UringCmd =>
+                            {
+                                successors.push((
+                                    edge.to.clone(),
+                                    WalkEdgeKind::CrossRepo(edge.resolved_by),
+                                ))
+                            }
+                            BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
+                            BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
+                        }
+                    }
+                }
+                if let Some(sites) = boundary.sites.get(&endpoint) {
+                    for site in sites.value() {
+                        if let Some(to) = &site.to {
+                            successors.push((to.clone(), WalkEdgeKind::SyscallGateway));
+                        }
+                    }
+                }
+            }
+            WalkStep::Callers => {
+                if let Some(edges) = ws.inbound.get(&endpoint) {
+                    for edge in edges.value() {
+                        let caller_role = effective_role(ws.role_of(&edge.from.repo), &edge.from);
+                        match classify_edge(caller_role, loc_role) {
+                            BoundaryVerdict::Allow => successors.push((
+                                edge.from.clone(),
+                                WalkEdgeKind::CrossRepo(edge.resolved_by),
+                            )),
+                            // The reversal of the permitted URING_CMD crossing.
+                            BoundaryVerdict::SyscallOnly
+                                if edge.resolved_by == ResolutionKind::UringCmd =>
+                            {
+                                successors.push((
+                                    edge.from.clone(),
+                                    WalkEdgeKind::CrossRepo(edge.resolved_by),
+                                ))
+                            }
+                            BoundaryVerdict::Forbidden => walk_stats.kernel_to_user += 1,
+                            BoundaryVerdict::SyscallOnly => walk_stats.syscall_only += 1,
+                        }
+                    }
+                }
+                // The gateway reversal: the userspace sites trapping into this
+                // kernel entry. Their call runs userspace->kernel and is
+                // permitted because these edges are SyscallEdges.
+                if let Some(sites) = boundary.callers.get(&endpoint) {
+                    for site in sites.value() {
+                        successors.push((site.from.clone(), WalkEdgeKind::SyscallGateway));
+                    }
+                }
+            }
+        }
+        successors
+    }
+
+    /// Breadth-first walk from every definition of `function` in `repo`,
+    /// stepping in `step`'s direction over the caller's federation snapshot,
+    /// so the build-time drop counts the caller reads come from the same build
+    /// the walk traversed. The start nodes are excluded from the result and
+    /// the walk stops expanding at `max_depth`; the drop counts are per query,
+    /// kept separate from the build-time counts. Each hit carries the kind of
+    /// edge that reached it, recorded when the hit is enqueued so no start
+    /// node needs a placeholder kind; the public structured methods map the
+    /// hits back to their location-only tuples.
+    fn walk_workspace(
+        &self,
+        ws: &WorkspaceCallGraph,
+        boundary: &SyscallBoundary,
+        repo: &str,
+        function: &str,
+        max_depth: usize,
+        step: WalkStep,
+    ) -> Result<(Vec<WorkspaceHit>, DropCounts)> {
+        let starts = self.resolve_start(repo, function)?;
+        let mut out = Vec::new();
+        let mut walk_stats = DropCounts::default();
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        for start in starts {
+            if seen.insert(endpoint_id(&start.repo, &start.key)) {
+                queue.push_back((start, 0usize));
+            }
+        }
+        while let Some((loc, depth)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+            for (next, kind) in self.workspace_successors(ws, boundary, &loc, step, &mut walk_stats)
+            {
+                if seen.insert(endpoint_id(&next.repo, &next.key)) {
+                    out.push((next.clone(), depth + 1, kind));
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+        Ok((out, walk_stats))
+    }
+
+    /// Transitive callees of `function` across the workspace: per-repo edges,
+    /// cross-repo links and the syscall gateway.
+    pub async fn get_callees_workspace(
+        &self,
+        repo: &str,
+        function: &str,
+        max_depth: usize,
+    ) -> Result<(Vec<(SymbolLocation, usize)>, DropCounts)> {
+        let repo = self.resolve_repo(repo)?;
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (hits, walk_stats) = self.walk_workspace(
+            &ws,
+            &boundary,
+            &repo,
+            function,
+            max_depth,
+            WalkStep::Callees,
+        )?;
+        Ok((
+            hits.into_iter()
+                .map(|(loc, depth, _)| (loc, depth))
+                .collect(),
+            walk_stats,
+        ))
+    }
+
+    /// Mirror of get_callees_workspace over callers: per-repo called_by edges,
+    /// inbound cross-repo edges and the reverse syscall index. The verdict
+    /// classifies the call direction, so a kernel entry lists its userspace
+    /// trap callers while a kernel caller of a tools/ node is refused.
+    pub async fn get_callers_workspace(
+        &self,
+        repo: &str,
+        function: &str,
+        max_depth: usize,
+    ) -> Result<(Vec<(SymbolLocation, usize)>, DropCounts)> {
+        let repo = self.resolve_repo(repo)?;
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (hits, walk_stats) = self.walk_workspace(
+            &ws,
+            &boundary,
+            &repo,
+            function,
+            max_depth,
+            WalkStep::Callers,
+        )?;
+        Ok((
+            hits.into_iter()
+                .map(|(loc, depth, _)| (loc, depth))
+                .collect(),
+            walk_stats,
+        ))
+    }
+
+    /// Shortest workspace call path from `from` in `from_repo` to `to` in
+    /// `to_repo`, walked like get_callees_workspace with predecessor tracking
+    /// over the caller's federation snapshot. None when no target definition
+    /// is reachable; a found path lists every node from the start to the
+    /// target, each paired with the kind of edge that reached it — None for
+    /// the start node, which no edge reaches.
+    fn find_call_path_workspace_kinded(
+        &self,
+        ws: &WorkspaceCallGraph,
+        boundary: &SyscallBoundary,
+        from_repo: &str,
+        from: &str,
+        to_repo: &str,
+        to: &str,
+    ) -> Result<(Option<Vec<WorkspacePathHop>>, DropCounts)> {
+        let starts = self.resolve_start(from_repo, from)?;
+        let targets: HashSet<String> = match self.call_graphs.get(to_repo) {
+            Some(graph) => graph
+                .keys_for_query(to)
+                .iter()
+                .map(|key| endpoint_id(to_repo, key))
+                .collect(),
+            None => HashSet::new(),
+        };
+        let mut walk_stats = DropCounts::default();
+        if targets.is_empty() {
+            return Ok((None, walk_stats));
+        }
+        let mut seen = HashSet::new();
+        let mut parent: HashMap<String, (String, SymbolLocation, WalkEdgeKind)> = HashMap::new();
+        let mut queue = VecDeque::new();
+        for start in starts {
+            if seen.insert(endpoint_id(&start.repo, &start.key)) {
+                queue.push_back(start);
+            }
+        }
+        let mut reached = None;
+        while let Some(loc) = queue.pop_front() {
+            let id = endpoint_id(&loc.repo, &loc.key);
+            if targets.contains(&id) {
+                reached = Some((id, loc));
+                break;
+            }
+            for (next, kind) in
+                self.workspace_successors(ws, boundary, &loc, WalkStep::Callees, &mut walk_stats)
+            {
+                let next_id = endpoint_id(&next.repo, &next.key);
+                if seen.insert(next_id.clone()) {
+                    parent.insert(next_id, (id.clone(), loc.clone(), kind));
+                    queue.push_back(next);
+                }
+            }
+        }
+        let path = reached.map(|(target_id, target_loc)| {
+            let mut hops = Vec::new();
+            let mut current = target_id;
+            let mut current_loc = target_loc;
+            loop {
+                match parent.get(&current) {
+                    Some((parent_id, parent_loc, kind)) => {
+                        hops.push((current_loc, Some(*kind)));
+                        current = parent_id.clone();
+                        current_loc = parent_loc.clone();
+                    }
+                    None => {
+                        hops.push((current_loc, None));
+                        break;
+                    }
+                }
+            }
+            hops.reverse();
+            hops
+        });
+        Ok((path, walk_stats))
+    }
+
+    /// Shortest workspace call path from `from` in `from_repo` to `to` in
+    /// `to_repo`, walked like get_callees_workspace with predecessor tracking.
+    /// None when no target definition is reachable; a found path lists every
+    /// node from the start to the target.
+    pub async fn find_call_path_workspace(
+        &self,
+        from_repo: &str,
+        from: &str,
+        to_repo: &str,
+        to: &str,
+    ) -> Result<(Option<Vec<SymbolLocation>>, DropCounts)> {
+        let from_repo = self.resolve_repo(from_repo)?;
+        let to_repo = self.resolve_repo(to_repo)?;
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (path, walk_stats) =
+            self.find_call_path_workspace_kinded(&ws, &boundary, &from_repo, from, &to_repo, to)?;
+        Ok((
+            path.map(|hops| hops.into_iter().map(|(loc, _)| loc).collect()),
+            walk_stats,
+        ))
+    }
+
+    /// The configured repos split into (ready, not ready), both sorted. A
+    /// workspace answer depends on which repos participated, so the readiness
+    /// list joins the workspace cache key and the not-ready repos are named
+    /// in the output: a partial answer must not read as complete.
+    fn workspace_readiness(&self) -> (Vec<String>, Vec<String>) {
+        let mut ready = Vec::new();
+        let mut not_ready = Vec::new();
+        for key in self.all_repo_keys() {
+            if self.call_graph_ready(&key) {
+                ready.push(key);
+            } else {
+                not_ready.push(key);
+            }
+        }
+        ready.sort();
+        not_ready.sort();
+        (ready, not_ready)
+    }
+
+    /// Content fingerprint over every ready repo. A workspace page cached
+    /// under the asked repo's hash alone would be served stale after any
+    /// other repo the walk read changed.
+    fn workspace_fingerprint(&self, ready: &[String]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for repo in ready {
+            hasher.update(repo.as_bytes());
+            hasher.update(self.compute_repo_hash(repo).as_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// One workspace walk for a list-shaped tool, formatted in the engine as
+    /// tagged rows: repo, file:line, depth and the incoming edge kind per row,
+    /// then the cap footer, the not-ready repos and the drop
+    /// counts. `step` picks the walk direction; `analysis_type`, `noun` and
+    /// `tool` name the per-repo counterpart whose cache entry and footer this
+    /// answer must not collide with. `transitive` keeps its per-repo meaning:
+    /// false walks depth 1, true walks to `max_depth`. The cache discriminator
+    /// carries cross_repo, transitive, the effective depth and the sorted
+    /// readiness list, and the entry is validated against the workspace
+    /// fingerprint, so a per-repo page is never served for a workspace query,
+    /// a page walked at another depth is never served for this query, and a
+    /// partial answer is never served once more repos are ready.
+    async fn walk_cross_repo_list(&self, args: WorkspaceListArgs<'_>) -> Result<String> {
+        use crate::extract::is_test_file;
+
+        let repo = self.resolve_repo(args.repo)?;
+        let exclude_tests = args.exclude_tests();
+
+        if args.function.trim().is_empty() {
+            return Err(anyhow!(
+                "{} requires a non-empty 'function' argument (the function/symbol name)",
+                args.tool
+            ));
+        }
+
+        if !self.call_graph_ready(&repo) {
+            return Err(anyhow!(
+                "Call graph not yet available — initialization in progress. \
+                 Please retry in a moment."
+            ));
+        }
+
+        let (ready, not_ready) = self.workspace_readiness();
+        let depth = args.effective_depth();
+        let cache_key = AnalysisCacheKey::with_discriminator(
+            &repo,
+            args.analysis_type,
+            format!(
+                "cross_repo|{}|{}|{}|{}|{}|{}|{}|{}",
+                args.function,
+                args.window.offset,
+                args.window.limit,
+                exclude_tests,
+                args.transitive,
+                depth,
+                ready.join(","),
+                not_ready.join(",")
+            ),
+        );
+        let fingerprint = self.workspace_fingerprint(&ready);
+        if self.options.cache_enabled {
+            if let Some(cached) = self
+                .analysis_cache
+                .get_if_hash_matches(&cache_key, &fingerprint)
+            {
+                return Ok(cached);
+            }
+        }
+
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (mut hits, walk_stats) =
+            self.walk_workspace(&ws, &boundary, &repo, args.function, depth, args.step)?;
+        if exclude_tests {
+            hits.retain(|(loc, _, _)| !is_test_file(&loc.file_path));
+        }
+
+        let output = format_workspace_walk(&args, &hits, &not_ready, &walk_stats, &ws.dropped);
+
+        if self.options.cache_enabled {
+            self.analysis_cache
+                .insert_with_hash(cache_key, output.clone(), Some(fingerprint));
+        }
+
+        Ok(output)
+    }
+
+    /// Callees of `function` across the workspace, formatted by
+    /// walk_cross_repo_list over the callees walk.
+    pub(crate) async fn get_callees_cross_repo(
+        &self,
+        repo: &str,
+        function: &str,
+        transitive: bool,
+        max_depth: usize,
+        exclude_tests: Option<bool>,
+        window: response_budget::ListWindow,
+    ) -> Result<String> {
+        let args = WorkspaceListArgs {
+            repo,
+            function,
+            transitive,
+            max_depth,
+            exclude_tests,
+            window,
+            step: WalkStep::Callees,
+            analysis_type: "callees_hybrid",
+            noun: "callees",
+            tool: "get_callees",
+            title: format!("Callees of `{}`", function),
+        };
+        self.walk_cross_repo_list(args).await
+    }
+
+    /// Callers of `function` across the workspace, formatted by
+    /// walk_cross_repo_list over the callers walk.
+    pub(crate) async fn get_callers_cross_repo(
+        &self,
+        repo: &str,
+        function: &str,
+        transitive: bool,
+        max_depth: usize,
+        exclude_tests: Option<bool>,
+        window: response_budget::ListWindow,
+    ) -> Result<String> {
+        let args = WorkspaceListArgs {
+            repo,
+            function,
+            transitive,
+            max_depth,
+            exclude_tests,
+            window,
+            step: WalkStep::Callers,
+            analysis_type: "callers_hybrid",
+            noun: "callers",
+            tool: "get_callers",
+            title: format!("Callers of `{}`", function),
+        };
+        self.walk_cross_repo_list(args).await
+    }
+
+    /// Workspace call path from `from` in `from_repo` to `to` in `to_repo`,
+    /// formatted with the repo, file:line and incoming edge tag of every hop.
+    /// Not cached: the per-repo find_call_path does not cache either.
+    pub(crate) async fn find_call_path_cross_repo(
+        &self,
+        from_repo: &str,
+        from: &str,
+        to_repo: &str,
+        to: &str,
+    ) -> Result<String> {
+        let from_repo = self.resolve_repo(from_repo)?;
+        let to_repo = self.resolve_repo(to_repo)?;
+
+        if !self.call_graph_ready(&from_repo) {
+            return Err(anyhow!(
+                "Call graph not yet available — initialization in progress. \
+                 Please retry in a moment."
+            ));
+        }
+
+        let (_, not_ready) = self.workspace_readiness();
+        let ws = self.workspace_graph.load_full();
+        let boundary = self.syscall_boundary.load_full();
+        let (path, walk_stats) =
+            self.find_call_path_workspace_kinded(&ws, &boundary, &from_repo, from, &to_repo, to)?;
+
+        let mut output = String::new();
+        output.push_str(&format!(
+            "# Call Path: `{}` → `{}` (workspace)\n\n",
+            from, to
+        ));
+        output.push_str(&not_ready_note(&not_ready));
+        match path {
+            Some(hops) => {
+                output.push_str(&format!("Found path with {} steps:\n\n", hops.len() - 1));
+                for (i, (loc, via)) in hops.iter().enumerate() {
+                    if i > 0 {
+                        output.push_str("  ↓\n");
+                    }
+                    let tag = match via {
+                        Some(kind) => walk_edge_tag(*kind),
+                        None => "(start)",
+                    };
+                    output.push_str(&format!(
+                        "{}. `{}` at `{}:{}` in `{}` {}\n",
+                        i + 1,
+                        bare_name_of(&loc.key),
+                        loc.file_path,
+                        loc.line,
+                        loc.repo,
+                        tag
+                    ));
+                }
+            }
+            None => {
+                output.push_str("*No path found between these functions.*\n");
+            }
+        }
+        output.push('\n');
+        output.push_str(&workspace_counts_footer(&walk_stats, &ws.dropped));
+        Ok(output)
     }
 
     /// Check if background initialization has completed
@@ -2486,18 +3857,23 @@ impl CodeIntelEngine {
 
         // Build call graph if enabled
         if self.options.call_graph_enabled && !trees_for_callgraph.is_empty() {
-            if let Some(call_graph) = self.call_graphs.get(&repo_name) {
-                let call_graph_start = std::time::Instant::now();
-                if let Err(e) = call_graph.build_from_files(&trees_for_callgraph) {
-                    warn!("Failed to build call graph for {}: {}", repo_name, e);
-                } else {
-                    info!(
-                        "Built call graph for {} with {} files in {:?}",
-                        repo_name,
-                        trees_for_callgraph.len(),
-                        call_graph_start.elapsed()
-                    );
-                }
+            // A repo registered after startup has no call_graphs entry yet;
+            // create it here so the graph is built on first index, not only
+            // after a manual reindex.
+            let call_graph = self
+                .call_graphs
+                .entry(repo_name.clone())
+                .or_insert_with(CallGraph::new);
+            let call_graph_start = std::time::Instant::now();
+            if let Err(e) = call_graph.build_from_files(&trees_for_callgraph) {
+                warn!("Failed to build call graph for {}: {}", repo_name, e);
+            } else {
+                info!(
+                    "Built call graph for {} with {} files in {:?}",
+                    repo_name,
+                    trees_for_callgraph.len(),
+                    call_graph_start.elapsed()
+                );
             }
         }
 
@@ -2640,6 +4016,9 @@ impl CodeIntelEngine {
                 );
             }
         }
+        // The catch-up re-indexed repos above; refresh the derived federation
+        // once per pass, not per repo.
+        self.rebuild_workspace_call_graph();
     }
 
     /// Keep a repo's definition map in step with one changed file.
@@ -3301,6 +4680,7 @@ impl CodeIntelEngine {
         self.analysis_cache.clear();
         self.query_cache.clear();
         let result = self.index_repos().await;
+        self.rebuild_workspace_call_graph();
         self.rebase_memory_baseline();
         result
     }
@@ -3340,6 +4720,22 @@ impl CodeIntelEngine {
                     }
                     .into());
                 };
+                // A cold first pass on a large repo exceeds the upstream
+                // timeout inside the request, so defer it and answer
+                // first-pass IndexBusy. Only a shared engine runs the
+                // deferred pass; defer_first_pass no-ops elsewhere, which
+                // would leave the repo unindexed while every retry is busy.
+                if !self.repos.contains_key(&repo_key) && self.shared_self.upgrade().is_some() {
+                    self.defer_first_pass(&repo_key);
+                    let (indexed_repos, total_repos) = self.indexing_progress();
+                    return Err(IndexBusy {
+                        first_pass: true,
+                        repo: repo_key,
+                        indexed_repos,
+                        total_repos,
+                    }
+                    .into());
+                }
                 self.rebuild_repo(&repo_key).await?;
                 if newly_registered {
                     Ok(format!("Registered and indexed repository: {}", repo_key))
@@ -3423,6 +4819,7 @@ impl CodeIntelEngine {
             self.indexed_repos_count.fetch_add(1, Ordering::Release);
         }
         self.rebase_memory_baseline();
+        self.rebuild_workspace_call_graph();
         Ok(())
     }
 
@@ -3797,6 +5194,15 @@ impl CodeIntelEngine {
             total_repos,
             first_pass: true,
         })
+    }
+
+    /// "Come back later" for a query that names no repo while any registered
+    /// repo still lacks a finished first pass, naming one such repo. Without
+    /// this the query answers from the finished repos only, silently partial.
+    pub(crate) fn any_first_pass_busy(&self) -> Option<IndexBusy> {
+        self.repos_being_indexed()
+            .iter()
+            .find_map(|key| self.first_pass_busy(key))
     }
 
     /// Helper to create a helpful error message for missing/invalid repo parameter
@@ -4207,6 +5613,36 @@ impl CodeIntelEngine {
             });
         }
 
+        // Backends can leave separate index entries for one symbol
+        // (merge_symbols folds only within a line window), so the list can
+        // hold one row twice or an Unknown-kind sighting of a name it also
+        // carries under a known kind. Collapse exact duplicate rows into
+        // the first and drop the Unknown-kind sighting; the surviving row
+        // keeps its own provenance note.
+        let known_names: HashSet<&str> = filtered
+            .iter()
+            .filter(|s| s.kind != SymbolKind::Unknown)
+            .map(|s| s.name.as_str())
+            .collect();
+        let mut seen_rows: HashSet<(&SymbolKind, &str, &str, usize, Option<&str>)> =
+            HashSet::new();
+        let filtered: Vec<&Symbol> = filtered
+            .iter()
+            .copied()
+            .filter(|s| {
+                if s.kind == SymbolKind::Unknown && known_names.contains(s.name.as_str()) {
+                    return false;
+                }
+                seen_rows.insert((
+                    &s.kind,
+                    s.name.as_str(),
+                    s.file_path.as_str(),
+                    s.start_line,
+                    s.signature.as_deref(),
+                ))
+            })
+            .collect();
+
         let total = filtered.len();
 
         // A file_pattern that matched nothing is indistinguishable from "this
@@ -4323,6 +5759,104 @@ impl CodeIntelEngine {
         }
         output.push_str("```\n");
         Ok(output)
+    }
+
+    /// Repo-relative files the persisted definition map names for `name`.
+    /// Empty when the repo has no map (no --persist, or no --index-filter, so
+    /// no build was started). The map is built from every file the walker
+    /// listed, so it still names files the index filters dropped, which the
+    /// symbol tables and the file cache never saw.
+    fn definition_map_files(&self, repo_path: &Path, name: &str) -> Vec<String> {
+        let Some(store) = self.index_store.as_ref() else {
+            return Vec::new();
+        };
+        if store.definition_stats(repo_path).is_none() {
+            return Vec::new();
+        }
+        store
+            .definitions_of(repo_path, &[name.to_string()])
+            .map(|hits| hits.into_iter().map(|hit| hit.file).collect())
+            .unwrap_or_default()
+    }
+
+    /// Which index filter keeps `rel_file` out of `repo_name`'s index, for a
+    /// file the definition map named. Names the compile_commands.json filter
+    /// when that filter dropped the file, --index-filter when the file sits
+    /// outside its scope, and a generic phrase when neither list records it.
+    fn dropped_file_filter_name(&self, repo_name: &str, repo_path: &Path, rel_file: &str) -> &'static str {
+        let abs = repo_path.join(rel_file);
+        let abs_canon = abs.canonicalize().unwrap_or_else(|_| abs.clone());
+        let cdb_dropped = self
+            .compile_commands_filtered_files
+            .get(repo_name)
+            .is_some_and(|files| {
+                files.iter().any(|f| {
+                    f == &abs
+                        || f.canonicalize()
+                            .map(|c| c == abs_canon)
+                            .unwrap_or(false)
+                })
+            });
+        if cdb_dropped {
+            return "the compile_commands.json filter";
+        }
+        if self.outside_index_filter(repo_name, repo_path, &abs) {
+            return "--index-filter";
+        }
+        "an index filter"
+    }
+
+    /// Render a definition the definition map located in a file the index
+    /// filters dropped. The map names only the file, so the file is re-parsed
+    /// here for the definition's own line span. None when the file cannot be
+    /// read or parsed, or no longer defines the name.
+    fn render_definition_map_definition(
+        &self,
+        repo_path: &Path,
+        symbol_name: &str,
+        rel_file: &str,
+        context_lines: usize,
+    ) -> Option<String> {
+        let file_path = validate_path(repo_path, rel_file).ok()?;
+        let content = std::fs::read_to_string(&file_path).ok()?;
+        let parsed = self.parser.parse_file(&file_path, &content).ok()?;
+        let symbol = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == symbol_name)?;
+        let lines: Vec<&str> = content.lines().collect();
+        let end = (symbol.end_line + context_lines).min(lines.len());
+        let start = symbol
+            .start_line
+            .saturating_sub(context_lines + 1)
+            .min(end);
+
+        let mut output = String::new();
+        output.push_str(&format!("# {}\n\n", symbol_name));
+        output.push_str(&format!("**File**: `{}`\n", rel_file));
+        output.push_str(&format!(
+            "**Lines**: {}-{}\n",
+            symbol.start_line, symbol.end_line
+        ));
+        output.push_str(
+            "**Provenance**: located via the definition map; the file is not in the \
+             index (dropped by --index-filter or the compile_commands.json filter), \
+             so the symbol tables missed it\n\n",
+        );
+        output.push_str("```");
+        output.push_str(get_language_id(rel_file));
+        output.push('\n');
+        for (offset, line) in lines[start..end].iter().enumerate() {
+            let line_num = start + offset + 1;
+            let marker = if line_num >= symbol.start_line && line_num <= symbol.end_line {
+                "→"
+            } else {
+                " "
+            };
+            output.push_str(&format!("{} {:4} │ {}\n", marker, line_num, line));
+        }
+        output.push_str("```\n");
+        Some(output)
     }
 
     /// Render a symbol located by a live workspace/symbol query. Mirrors
@@ -4478,6 +6012,20 @@ impl CodeIntelEngine {
                         }
                     }
                 }
+                // The definition map is built from every file the walker
+                // listed, so it still names a file the index filters dropped,
+                // which the symbol tables above never saw. Re-parse the named
+                // file for the definition's own line span.
+                for rel_file in self.definition_map_files(&repo_path, symbol_name) {
+                    if let Some(rendered) = self.render_definition_map_definition(
+                        &repo_path,
+                        symbol_name,
+                        &rel_file,
+                        context_lines,
+                    ) {
+                        return Ok(rendered);
+                    }
+                }
                 // Still nothing: offer near-miss candidates rather than a bare error,
                 // so the caller can re-query instead of falling back to grep.
                 let mut hints: Vec<&str> = symbols
@@ -4582,6 +6130,17 @@ impl CodeIntelEngine {
 
         // A pattern the regex crate rejects has to say so: silently matching
         // nothing reads as "the code is not there".
+        // Text mode unescapes grep-style backslash escapes (\\( → (, \\[ → [,
+        // etc.) so a caller can paste a grep pattern and get literal matches.
+        let query_owned;
+        let query = match mode {
+            Some("regex") => query,
+            Some("text") | None => {
+                query_owned = unescape_grep_pattern(query);
+                &query_owned
+            }
+            Some(_other) => query,
+        };
         let pattern = match mode {
             Some("regex") => Some(regex::Regex::new(query).map_err(|e| {
                 anyhow!(
@@ -4837,6 +6396,16 @@ impl CodeIntelEngine {
         let mut output = String::new();
         output.push_str(&format!("# Search Results for: `{}`\n\n", query));
         output.push_str(&format!("Found {} results\n\n", results.len()));
+        // A zero-result answer names a filter that dropped the files which
+        // would have matched, as find_symbols does, instead of reading as
+        // "the code is not there". A revision search reads trees through
+        // git, so no index filter applies to it.
+        if results.is_empty() && revision.is_none() {
+            for repo_name in &repos_to_search {
+                output.push_str(&self.compile_commands_filter_note(repo_name, glob.as_ref()));
+                output.push_str(&self.index_filter_note(repo_name, file_pattern.or(Some(query))));
+            }
+        }
         if used_fallback && !results.is_empty() {
             output.push_str(
                 "*No single line contained all terms; showing files that contain every term \
@@ -6401,6 +7970,9 @@ impl CodeIntelEngine {
         // compile_commands.json restart that touches no sources leaves count 0).
         if count > 0 {
             self.refresh_memory_snapshot();
+            // One federation rebuild per completed watch batch, not per file
+            // event; the call graphs were updated in the loop above.
+            self.rebuild_workspace_call_graph();
         }
 
         info!(
@@ -6591,6 +8163,7 @@ impl CodeIntelEngine {
 
         let diff = git_repo.commit_diff(commit, base, path, context_lines, function_context)?;
         let files = split_diff_by_file(&diff);
+        let preamble = diff_preamble(&diff);
 
         let mut output = String::new();
         match base {
@@ -6599,6 +8172,16 @@ impl CodeIntelEngine {
         }
         if let Some(p) = path {
             output.push_str(&format!("**File**: `{}`\n\n", p));
+        }
+        // The commit header and message sit ahead of the first file header;
+        // emit them here so a pathspec that matched no file still shows what
+        // the commit was. A plain `git diff` (base=Some) has no preamble.
+        if !preamble.is_empty() {
+            output.push_str(preamble);
+            if !preamble.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push('\n');
         }
         output.push_str(&format!("**Files changed**: {}\n\n", files.len()));
         for file in &files {
@@ -7771,6 +9354,25 @@ impl CodeIntelEngine {
             && !is_indexed_symbol
             && call_graph.get_callers(function).is_empty()
         {
+            // The definition map is built from every walked file, so it can
+            // name a definition whose file an index filter dropped. Name that
+            // file instead of reporting the symbol as absent: "not found"
+            // reads as "does not exist", and the caller would grep for a
+            // function that is defined right there.
+            let repo_path = PathBuf::from(&repo);
+            if let Some(rel_file) = self
+                .definition_map_files(&repo_path, function)
+                .into_iter()
+                .next()
+            {
+                let reason = self.dropped_file_filter_name(&repo, &repo_path, &rel_file);
+                return Err(anyhow!(
+                    "Symbol '{}' is defined in `{}`, but that file is not indexed \
+                     (dropped by {}), so its callers cannot be listed. Reindex with \
+                     the file in scope to query its callers.",
+                    function, rel_file, reason
+                ));
+            }
             return Err(anyhow!(
                 "Symbol '{}' not found in repository '{}'.",
                 function,
@@ -8935,6 +10537,49 @@ impl CodeIntelEngine {
             }
         }
 
+        // Sources the compile_commands.json coverage filter dropped are absent
+        // from the file cache, so the scan above never sees their lines; a
+        // header-only answer would read as exhaustive. Grep the dropped files
+        // too and label their hits as not indexed.
+        let mut dropped_hits: std::collections::HashSet<(String, usize)> =
+            std::collections::HashSet::new();
+        if let Some(dropped) = self.compile_commands_filtered_files.get(&repo_name) {
+            let mut files: Vec<PathBuf> = dropped.iter().cloned().collect();
+            files.sort();
+            for abs in files {
+                let Ok(content) = std::fs::read_to_string(&abs) else {
+                    continue;
+                };
+                let rel_path = abs
+                    .strip_prefix(&repo_path)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| abs.to_string_lossy().to_string());
+                if exclude_tests && is_test_file(&rel_path) {
+                    continue;
+                }
+                for (line_num, line) in content.lines().enumerate() {
+                    let is_import = line.contains("import ")
+                        || line.contains("use ")
+                        || line.contains("from ")
+                        || line.contains("require(");
+                    if !include_imports && is_import {
+                        continue;
+                    }
+                    if line.contains(symbol_name)
+                        && crate::dfg::contains_word(line, symbol_name)
+                    {
+                        usages.push((
+                            rel_path.clone(),
+                            line_num + 1,
+                            "usage (file not indexed: dropped by the compile_commands.json filter)"
+                                .to_string(),
+                        ));
+                        dropped_hits.insert((rel_path.clone(), line_num + 1));
+                    }
+                }
+            }
+        }
+
         // Query all enabled semantic backends to cross-validate textual hits.
         // Neither source alone is trusted (grep over-reports, a cold backend
         // under-reports), so results are labelled, not replaced.
@@ -8987,7 +10632,9 @@ impl CodeIntelEngine {
 
             let mut rows: Vec<(String, usize, String)> = Vec::new();
             for (file, line, _) in &usages {
-                let label = if all_semantic_keys.contains(&(file.clone(), *line)) {
+                let label = if dropped_hits.contains(&(file.clone(), *line)) {
+                    "not indexed (dropped source)".to_string()
+                } else if all_semantic_keys.contains(&(file.clone(), *line)) {
                     "confirmed".to_string()
                 } else {
                     "syntactic-only".to_string()
@@ -9012,7 +10659,11 @@ impl CodeIntelEngine {
             } else {
                 let confirmed = rows.iter().filter(|r| r.2 == "confirmed").count();
                 let syntactic = rows.iter().filter(|r| r.2 == "syntactic-only").count();
-                let backend_only = rows.len() - confirmed - syntactic;
+                let not_indexed = rows
+                    .iter()
+                    .filter(|r| r.2 == "not indexed (dropped source)")
+                    .count();
+                let backend_only = rows.len() - confirmed - syntactic - not_indexed;
 
                 // Build a sorted, deduplicated list of active backend labels
                 let mut active: Vec<&str> = backends.keys().map(String::as_str).collect();
@@ -9027,8 +10678,9 @@ impl CodeIntelEngine {
                 output.push_str(&format!(
                     "*{} confirmed, {} syntactic-only (no backend confirmed — possible \
                      false match or unindexed TU), {} backend-only (backend found, \
-                     text search missed)*\n\n",
-                    confirmed, syntactic, backend_only
+                     text search missed), {} in sources the compile_commands.json \
+                     filter dropped (not indexed)*\n\n",
+                    confirmed, syntactic, backend_only, not_indexed
                 ));
                 output.push_str("| File | Line | Source |\n");
                 output.push_str("|------|------|--------|\n");
@@ -10090,6 +11742,28 @@ fn expand_braces(pattern: &str) -> std::result::Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Unescape grep-style backslash escapes in a text-mode search query so a
+/// caller can paste a grep pattern and get literal matches: `\\(` becomes
+/// `(`, `\\)` becomes `)`, `\\[` becomes `[`, etc. A backslash before any
+/// other character is left alone.
+fn unescape_grep_pattern(query: &str) -> String {
+    let mut result = String::with_capacity(query.len());
+    let mut chars = query.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some(&next) if "()[]{}.*+?^$|\\".contains(next) => {
+                    result.push(chars.next().unwrap());
+                }
+                _ => result.push(c),
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
 /// The `file_pattern` glob of a find_symbols or search_code call. A bare file
 /// name, also one brace alternative, matches at any depth.
 fn compile_file_pattern(pattern: &str) -> Result<FilePattern> {
@@ -10421,6 +12095,129 @@ fn degraded_note(call_graph: &CallGraph) -> String {
     }
 }
 
+/// The output tag for the edge a workspace row was reached by.
+fn walk_edge_tag(kind: WalkEdgeKind) -> &'static str {
+    match kind {
+        WalkEdgeKind::Intra => "[intra]",
+        WalkEdgeKind::KernelIntra => "[kernel intra]",
+        WalkEdgeKind::CrossRepo(ResolutionKind::Unique) => "[cross-repo, Unique]",
+        WalkEdgeKind::CrossRepo(ResolutionKind::ManifestOrder) => "[cross-repo, ManifestOrder]",
+        WalkEdgeKind::CrossRepo(ResolutionKind::UringCmd) => "[cross-repo, UringCmd]",
+        WalkEdgeKind::SyscallGateway => "[syscall gateway]",
+    }
+}
+
+/// Note naming the repos a workspace walk could not read yet, or empty when
+/// every configured repo is ready. Without it a partial answer reads as
+/// complete.
+fn not_ready_note(not_ready: &[String]) -> String {
+    if not_ready.is_empty() {
+        return String::new();
+    }
+    format!(
+        "*Workspace walk answers from ready repos only; not yet ready: {}*\n\n",
+        not_ready.join(", ")
+    )
+}
+
+/// The drop-count footer: this walk's refused edges next to the build-time
+/// totals, under the plan's labels. Without it a dropped edge passes silent.
+fn workspace_counts_footer(walk_stats: &DropCounts, build_dropped: &DropCounts) -> String {
+    format!(
+        "(this walk: {} kernel->user, {} syscall-only; build totals: {} kernel->user, \
+         {} syscall-only-by-name, {} not-listed, {} trap-number-not-literal, \
+         {} uring-cmd-handler-unresolved)\n",
+        walk_stats.kernel_to_user,
+        walk_stats.syscall_only,
+        build_dropped.kernel_to_user,
+        build_dropped.syscall_only,
+        build_dropped.not_listed,
+        build_dropped.trap_number_not_literal,
+        build_dropped.uring_cmd_handler_unresolved
+    )
+}
+
+/// Cap footer for a workspace walk: the follow-up call repeats cross_repo=true
+/// and the applicable walk options so paging stays on this query. `max_depth`
+/// is the effective depth, equal to the query's max_depth when transitive.
+fn workspace_cap_footer(
+    capped: &response_budget::ListCap,
+    transitive: bool,
+    max_depth: usize,
+    exclude_tests: bool,
+) -> String {
+    if capped.shown >= capped.total.saturating_sub(capped.offset) {
+        return String::new();
+    }
+    let mut query = String::from("cross_repo=true");
+    if transitive {
+        query.push_str(&format!(", transitive=true, max_depth={}", max_depth));
+    }
+    if exclude_tests {
+        query.push_str(", exclude_tests=true");
+    }
+    format!(
+        "*Showing {} of {}. Next page: {}({}, offset={}). All: {}({}, limit=0).*\n",
+        capped.shown,
+        capped.total,
+        capped.tool,
+        query,
+        capped.offset + capped.shown,
+        capped.tool,
+        query
+    )
+}
+
+/// Render a workspace walk as tagged rows — repo, file:line, depth and the
+/// incoming edge tag per row — then the cap footer, the not-ready repos and
+/// the drop counts. The footer's follow-up call keeps cross_repo=true and the
+/// applicable walk options. Without the tags a cross-repo row is
+/// indistinguishable from an intra-repo one.
+fn format_workspace_walk(
+    args: &WorkspaceListArgs<'_>,
+    hits: &[WorkspaceHit],
+    not_ready: &[String],
+    walk_stats: &DropCounts,
+    build_dropped: &DropCounts,
+) -> String {
+    let mut output = String::new();
+    output.push_str(&format!("# {} (workspace)\n\n", args.title));
+    output.push_str(&format!(
+        "Found {} workspace {} (max depth: {})\n\n",
+        hits.len(),
+        args.noun,
+        args.effective_depth()
+    ));
+    output.push_str(&not_ready_note(not_ready));
+    let (page, capped) = response_budget::cap(hits, args.window, args.tool);
+    for (loc, depth, kind) in page {
+        output.push_str(&format!(
+            "- `{}` at `{}:{}` in `{}` (depth: {}) {}\n",
+            bare_name_of(&loc.key),
+            loc.file_path,
+            loc.line,
+            loc.repo,
+            depth,
+            walk_edge_tag(*kind)
+        ));
+    }
+    if hits.is_empty() {
+        output.push_str(&format!("*No {} found.*\n", args.noun));
+    }
+    if capped.truncated() {
+        output.push('\n');
+        output.push_str(&workspace_cap_footer(
+            &capped,
+            args.transitive,
+            args.effective_depth(),
+            args.exclude_tests(),
+        ));
+    }
+    output.push('\n');
+    output.push_str(&workspace_counts_footer(walk_stats, build_dropped));
+    output
+}
+
 /// True when the hover of a type shows an empty `{ }` body: a C language
 /// server can print it for a struct that has fields.
 fn hover_hides_type_body(kind: &SymbolKind, hover_text: &str) -> bool {
@@ -10484,8 +12281,9 @@ struct DiffFile<'a> {
     text: &'a str,
 }
 
-/// Split a `git show` patch into per-file sections, in git's order. Text before
-/// the first header rides along with the first section rather than being lost.
+/// Split a `git show` patch into per-file sections, in git's order. Every
+/// section starts at its own header; the text before the first header is
+/// [`diff_preamble`]'s.
 fn split_diff_by_file(diff: &str) -> Vec<DiffFile<'_>> {
     let mut headers: Vec<usize> = Vec::new();
     let mut offset = 0;
@@ -10504,10 +12302,26 @@ fn split_diff_by_file(diff: &str) -> Vec<DiffFile<'_>> {
             let header_line = diff[*header_start..end].lines().next().unwrap_or("");
             DiffFile {
                 path: diff_header_path(header_line),
-                text: &diff[if idx == 0 { 0 } else { *header_start }..end],
+                text: &diff[*header_start..end],
             }
         })
         .collect()
+}
+
+/// The text of a `git show` patch before the first per-file header: the
+/// commit header and message that `--format=` prints. Empty when the patch
+/// starts at its first header (a plain `git diff`); the whole text when no
+/// header exists (a pathspec that matched no file prints only the header
+/// and message).
+fn diff_preamble(diff: &str) -> &str {
+    let mut offset = 0;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
+            return &diff[..offset];
+        }
+        offset += line.len();
+    }
+    diff
 }
 
 /// The path named by a `diff --git a/x b/x` or `diff --cc x` header line.
@@ -11632,6 +13446,87 @@ similarity index 90%
         assert!(capped.contains("## Files not shown"));
     }
 
+    /// A pathspec that matches no file still answers with the commit
+    /// message; a matching path shows the message exactly once.
+    #[tokio::test]
+    async fn a_commit_diff_keeps_the_message_when_the_path_matches_nothing() {
+        fn run_git(dir: &Path, args: &[&str]) {
+            let out = std::process::Command::new("git")
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        }
+
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        write_file(&repo.join("msg_a.txt"), "zero\n");
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-q", "-m", "base"]);
+        write_file(&repo.join("msg_a.txt"), "one\n");
+        run_git(
+            &repo,
+            &[
+                "commit",
+                "-qa",
+                "-m",
+                "keep the widget paused\n\nThe body says why.",
+            ],
+        );
+
+        let engine = CodeIntelEngine::with_options(
+            temp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                git_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let repo_arg = repo.to_str().unwrap();
+
+        let missed = engine
+            .get_commit_diff(
+                repo_arg,
+                "HEAD",
+                None,
+                Some("no/such/file.txt"),
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            missed.contains("**Files changed**: 0"),
+            "diff was: {}",
+            missed
+        );
+        assert!(missed.contains("keep the widget paused"), "{}", missed);
+        assert!(missed.contains("The body says why"), "{}", missed);
+
+        let matched = engine
+            .get_commit_diff(repo_arg, "HEAD", None, Some("msg_a.txt"), None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            matched.matches("keep the widget paused").count(),
+            1,
+            "{}",
+            matched
+        );
+    }
+
     /// `base` turns get_commit_diff into the combined diff from `base` to
     /// `commit`: a file changed by two commits shows once, with both edits.
     #[tokio::test]
@@ -12057,6 +13952,56 @@ similarity index 90%
         }
     }
 
+    /// A cold reindex on the daemon path used to run the first pass inline,
+    /// which on a large repo exceeds the upstream timeout. With the update
+    /// gate free it now answers first-pass IndexBusy instead, and the
+    /// deferred pass indexes the repo once reindex returns and drops its
+    /// leases. A warm reindex still rebuilds inline.
+    #[tokio::test]
+    async fn cold_reindex_on_a_shared_engine_defers_the_first_pass() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("adopted");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(&repo.join("main.c"), "int main(void) { return 0; }\n");
+        let engine = CodeIntelEngine::new(temp.path().join("index"), vec![])
+            .await
+            .unwrap()
+            .into_shared();
+        let key = canonical_repo_key(&repo).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = engine
+            .reindex(Some(&repo.to_string_lossy()))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<IndexBusy>()
+                .is_some_and(|busy| busy.first_pass && busy.repo == key),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "cold reindex took {:?}, looks like it indexed inline",
+            started.elapsed()
+        );
+        assert!(!engine.repos.contains_key(&key));
+
+        // The deferred pass waits for reindex to drop its leases, indexes the
+        // repo, and clears its marker when done.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !engine.repos.contains_key(&key) || !engine.deferred_first_passes.lock().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{key} still unindexed 10s after the deferred reindex"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let message = engine.reindex(Some(&repo.to_string_lossy())).await.unwrap();
+        assert!(message.contains("Re-indexed"), "{message}");
+    }
+
     /// get_index_status printed "Complete" next to "20/21 repositories" while
     /// a repo adopted after startup was still indexing.
     #[tokio::test]
@@ -12240,6 +14185,51 @@ similarity index 90%
             1,
             "consecutive matches are one region: {out}"
         );
+    }
+
+    /// A search whose hits all lie outside the index_filter answers with
+    /// the filter named as the reason, not a bare zero.
+    #[tokio::test]
+    async fn search_code_names_index_filter_as_the_reason_for_zero() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        write_file(&repo.join("kept/xyz_kept.rs"), "pub fn xyz_kept() {}\n");
+        write_file(&repo.join("other/xyz_other.rs"), "pub fn xyz_other() {}\n");
+        let engine = CodeIntelEngine::with_options(
+            tmp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                index_filter: vec!["kept".to_string()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let missed = engine
+            .search_code(
+                Some(&repo_key),
+                "xyz_other",
+                Some("other/*"),
+                100,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(missed.contains("Found 0 results"), "{}", missed);
+        assert!(missed.contains("indexes only `kept`"), "{}", missed);
+        assert!(missed.contains("`other/*`"), "{}", missed);
+
+        let found = engine
+            .search_code(Some(&repo_key), "xyz_kept", None, 100, None, None, None)
+            .await
+            .unwrap();
+        assert!(found.contains("xyz_kept"), "{}", found);
+        assert!(!found.contains("indexes only"), "{}", found);
     }
 
     /// Regression: six results were the same location, one per index
@@ -13190,6 +15180,119 @@ similarity index 90%
         drop(batch);
     }
 
+    /// get_symbol_definition answers for a symbol whose defining file sits
+    /// outside --index-filter: the symbol tables hold only indexed files, but
+    /// the definition map is built from every walked file and names the
+    /// out-of-scope file, which is then re-parsed for the line span.
+    #[tokio::test]
+    async fn get_symbol_definition_falls_back_to_the_definition_map() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(&repo.join("src/caller.c"), "void helper_fn(void) {}\n");
+        write_file(
+            &repo.join("kernel/fork.c"),
+            "void __put_task_struct(void) {\n\tint released = 0;\n\t(void)released;\n}\n",
+        );
+        let engine = CodeIntelEngine::with_options(
+            temp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                persist_enabled: true,
+                index_filter: vec!["src".to_string()],
+                ..EngineOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        engine.catch_up_on_definition_maps().await;
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        // The out-of-scope file contributes no symbols to the index.
+        let output = engine
+            .find_symbols(&repo_key, None, Some("__put_task_struct"), None, None, 100)
+            .await
+            .unwrap();
+        assert!(
+            output.contains("Found 0 symbols"),
+            "kernel/fork.c should be outside the index, got:\n{output}"
+        );
+
+        let output = engine
+            .get_symbol_definition(&repo_key, "__put_task_struct", 3)
+            .await
+            .unwrap();
+        assert!(
+            output.contains("kernel/fork.c"),
+            "definition map fallback should name the out-of-scope file, got:\n{output}"
+        );
+        assert!(
+            output.contains("definition map"),
+            "the answer should say the definition map located it, got:\n{output}"
+        );
+        assert!(
+            output.contains("__put_task_struct(void)"),
+            "the re-parsed definition should be shown, got:\n{output}"
+        );
+    }
+
+    /// get_callers names the defining file when an index filter dropped it,
+    /// instead of reporting the symbol as not found: the definition map is
+    /// built from every walked file, so it still names the out-of-scope file,
+    /// but the call graph holds no nodes for it.
+    #[tokio::test]
+    async fn get_callers_names_the_file_an_index_filter_dropped() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(&repo.join("src/caller.c"), "void helper_fn(void) {}\n");
+        write_file(
+            &repo.join("kernel/fork.c"),
+            "void __put_task_struct(void) {\n\tint released = 0;\n\t(void)released;\n}\n",
+        );
+        let engine = CodeIntelEngine::with_options(
+            temp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                persist_enabled: true,
+                call_graph_enabled: true,
+                index_filter: vec!["src".to_string()],
+                ..EngineOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        engine.catch_up_on_definition_maps().await;
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let err = engine
+            .get_callers(
+                &repo_key,
+                "__put_task_struct",
+                false,
+                1,
+                None,
+                response_budget::ListWindow::new(0, 0),
+            )
+            .await
+            .expect_err("an out-of-scope definition has no callers to list");
+        let message = format!("{err}");
+        assert!(
+            message.contains("kernel/fork.c"),
+            "the error should name the defining file, got: {message}"
+        );
+        assert!(
+            message.contains("not indexed"),
+            "the error should say the file is not indexed, got: {message}"
+        );
+        assert!(
+            message.contains("--index-filter"),
+            "the error should name the filter that dropped the file, got: {message}"
+        );
+    }
+
     /// A repo named by a query is stamped, which is what keeps one in active
     /// use out of the sweep however long the server runs.
     #[tokio::test]
@@ -14011,6 +16114,70 @@ similarity index 90%
     }
 
     #[tokio::test]
+    async fn find_symbol_usages_greps_compile_commands_dropped_sources() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        // 20 files, 5 listed = 25% coverage: the filter engages and drops
+        // the 15 unlisted sources.
+        let listed = ["a.c", "b.c", "c.c", "d.c", "e.c"];
+        let dropped = ["x.c", "y.c", "z.c", "w.c", "v.c", "u.c", "t.c", "s.c",
+                        "r.c", "q.c", "p.c", "o.c", "n.c", "m.c", "l.c"];
+        for name in listed.iter().chain(dropped.iter()) {
+            write_file(
+                &repo.join(name),
+                &format!("int {}(void) {{ return helper_target(); }}\n", name.replace('.', "_")),
+            );
+        }
+        // The dropped files use the symbol; a listed file defines it.
+        write_file(&repo.join("a.c"), "int helper_target(void) { return 42; }\n");
+        write_file(
+            &repo.join("x.c"),
+            "int x_c(void) { return helper_target(); }\n",
+        );
+        let entries: Vec<String> = listed
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"directory": "{}", "command": "cc -c {}", "file": "{}"}}"#,
+                    repo.display(),
+                    name,
+                    repo.join(name).canonicalize().unwrap().display()
+                )
+            })
+            .collect();
+        let cdb = repo.join("compile_commands.json");
+        write_file(&cdb, &format!("[{}]", entries.join(",")));
+
+        let engine = CodeIntelEngine::with_options(
+            tmp.path().join("index"),
+            vec![repo.clone()],
+            EngineOptions {
+                use_compile_commands: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let output = engine
+            .find_symbol_usages(&repo_key, "helper_target", true, None)
+            .await
+            .unwrap();
+
+        // The dropped file's usage must appear, labelled as not indexed.
+        assert!(
+            output.contains("x.c"),
+            "dropped file x.c usage missing:\n{output}"
+        );
+        assert!(
+            output.contains("not indexed"),
+            "dropped file hit not labelled:\n{output}"
+        );
+    }
+
+    #[tokio::test]
     async fn file_pattern_bare_name_matches_any_depth_and_bad_glob_is_an_error() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path();
@@ -14199,6 +16366,17 @@ similarity index 90%
     }
 
     #[test]
+    fn unescape_grep_pattern_strips_backslash_before_metacharacters() {
+        assert_eq!(unescape_grep_pattern(r"unlocked_ioctl\(file"), "unlocked_ioctl(file");
+        assert_eq!(unescape_grep_pattern(r"SYSCALL_DEFINE3\(ioctl\)"), "SYSCALL_DEFINE3(ioctl)");
+        assert_eq!(unescape_grep_pattern(r"foo\[bar\]"), "foo[bar]");
+        assert_eq!(unescape_grep_pattern(r"a\\b"), "a\\b");
+        // A backslash before a non-metacharacter is left alone.
+        assert_eq!(unescape_grep_pattern(r"foo\dbar"), r"foo\dbar");
+        assert_eq!(unescape_grep_pattern("plain"), "plain");
+    }
+
+    #[test]
     fn compile_file_pattern_bare_names_in_braces_match_any_depth() {
         let fp = compile_file_pattern("{widget.go,gadget.go}").unwrap();
         assert!(fp.matches("test/helper/widget/widget.go"));
@@ -14234,6 +16412,55 @@ similarity index 90%
             .unwrap();
 
         assert!(output.contains("## Type aliases\n"), "{output}");
+    }
+
+    /// One row per symbol: a second sighting of the same row collapses into
+    /// the first, and an Unknown-kind sighting drops when the name is
+    /// already listed under a known kind.
+    #[tokio::test]
+    async fn find_symbols_collapses_duplicate_rows() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        write_file(&repo.join("dedup.c"), "int dedup_fn(void) { return 0; }\n");
+        let engine = CodeIntelEngine::new(tmp.path().join("index"), vec![repo.clone()])
+            .await
+            .unwrap();
+        engine.complete_initialization().await.unwrap();
+        let repo_key = canonical_repo_key(&repo).unwrap();
+
+        let symbol = |name: &str, kind: SymbolKind, line: usize| Symbol {
+            name: name.to_string(),
+            kind,
+            file_path: "dedup.c".to_string(),
+            start_line: line,
+            end_line: line,
+            signature: None,
+            qualified_name: None,
+            doc_comment: None,
+            confirmed_by: SourceSet::TREE_SITTER,
+            line_conflicts: Vec::new(),
+        };
+        // The same row twice, an Unknown-kind sighting of the listed name,
+        // and an Unknown-kind symbol no known kind lists.
+        engine.symbols.insert(
+            repo_key.clone(),
+            vec![
+                symbol("dedup_fn", SymbolKind::Function, 1),
+                symbol("dedup_fn", SymbolKind::Function, 1),
+                symbol("dedup_fn", SymbolKind::Unknown, 1),
+                symbol("dedup_extra", SymbolKind::Unknown, 5),
+            ],
+        );
+
+        let output = engine
+            .find_symbols(&repo_key, None, Some("dedup"), None, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(output.matches("**dedup_fn**").count(), 1, "{}", output);
+        assert!(output.contains("## Functions\n"), "{}", output);
+        assert!(output.contains("**dedup_extra**"), "{}", output);
+        assert!(output.contains("Found 2 symbols"), "{}", output);
     }
 
     /// Regression: the superproject's compile_commands.json lists none of a

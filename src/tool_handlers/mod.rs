@@ -211,8 +211,14 @@ async fn query_leases(
             Err(_) => return Ok(Vec::new()),
         },
         // No repo named: the tool searches every indexed repo, so one repo
-        // mid-update would make the answer silently partial.
-        None => engine.all_repo_keys(),
+        // mid-update would make the answer silently partial. A registered
+        // repo without a finished first pass would do the same.
+        None => {
+            if let Some(busy) = engine.any_first_pass_busy() {
+                return Err(busy.into());
+            }
+            engine.all_repo_keys()
+        }
     };
     let mut leases = Vec::with_capacity(repos.len());
     for repo in repos {
@@ -513,6 +519,63 @@ mod tests {
             .expect_err("the repo has no finished index pass");
         let busy = refused.downcast_ref::<IndexBusy>().expect("EAGAIN");
         assert!(busy.first_pass);
+    }
+
+    /// A no-repo query while any registered repo lacks a finished first pass
+    /// would answer from the finished repos only, silently partial, so it is
+    /// refused with the same first-pass error a named repo gets, naming one
+    /// such repo. Once every repo has a finished pass, the query answers.
+    #[tokio::test]
+    async fn no_repo_query_is_refused_while_any_repo_lacks_a_first_pass() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let indexed = temp.path().join("indexed");
+        let pending = temp.path().join("pending");
+        std::fs::create_dir(&indexed).unwrap();
+        std::fs::create_dir(&pending).unwrap();
+        std::fs::write(indexed.join("xyz.c"), "int xyz_fn(void) { return 0; }\n").unwrap();
+        let engine = CodeIntelEngine::new(
+            temp.path().join("index"),
+            vec![indexed.clone(), pending.clone()],
+        )
+        .await
+        .unwrap();
+        let registry = ToolRegistry::new();
+        // Index one repo; the other keeps no finished first pass. This engine
+        // is not shared, so the reindex rebuilds inline.
+        engine
+            .reindex(Some(indexed.to_str().unwrap()))
+            .await
+            .unwrap();
+
+        // A query naming the finished repo still answers.
+        let answer = registry
+            .dispatch(
+                "search_code",
+                &engine,
+                serde_json::json!({ "repo": indexed.to_str().unwrap(), "query": "xyz_fn" }),
+            )
+            .await;
+        assert!(answer.is_ok(), "{:?}", answer.err());
+
+        // A query naming no repo is refused, naming the unfinished repo.
+        let pending_key = engine.resolve_repo(pending.to_str().unwrap()).unwrap();
+        let refused = registry
+            .dispatch("search_code", &engine, serde_json::json!({ "query": "xyz_fn" }))
+            .await
+            .expect_err("the pending repo has no finished first pass");
+        let busy = refused.downcast_ref::<IndexBusy>().expect("EAGAIN");
+        assert!(busy.first_pass);
+        assert_eq!(busy.repo, pending_key);
+
+        // Once every repo has a finished pass, the no-repo query answers.
+        engine
+            .reindex(Some(pending.to_str().unwrap()))
+            .await
+            .unwrap();
+        let answer = registry
+            .dispatch("search_code", &engine, serde_json::json!({ "query": "xyz_fn" }))
+            .await;
+        assert!(answer.is_ok(), "{:?}", answer.err());
     }
 
     /// A path pasted from a search result or an editor is absolute and already
