@@ -201,12 +201,12 @@ pub(crate) struct RawUringCmdSite {
     pub call_line: usize,
 }
 
-/// One file's URING_CMD submission sites plus the #include <...> paths the
-/// walk captured beside them; the join matches the includes against the
+/// One file's URING_CMD submission sites plus the #include paths the walk
+/// captured beside them; the join matches the includes against the
 /// handler table, so a user-configured header works without re-walking.
 #[derive(Debug, Clone)]
 pub(crate) struct RawUringCmdFile {
-    /// Header paths as written in #include <...>, without the brackets.
+    /// Header paths as written in #include, without the delimiters.
     pub includes: Vec<String>,
     /// Submission sites in this file.
     pub sites: Vec<RawUringCmdSite>,
@@ -1430,6 +1430,7 @@ impl CallGraph {
             ],
         ),
         ("linux/fuse.h", &["fuse_uring_cmd"]),
+        ("fuse_kernel.h", &["fuse_uring_cmd"]),
         ("linux/btrfs.h", &["btrfs_uring_cmd"]),
         ("linux/blkdev.h", &["blkdev_uring_cmd"]),
     ];
@@ -1555,17 +1556,20 @@ impl CallGraph {
                 }
             }
 
-            // Capture #include <...> paths for the URING_CMD join; the node
-            // text keeps the angle brackets the handler table keys omit.
+            // Capture #include paths for the URING_CMD join, angle-bracket and
+            // quoted alike; the node text keeps the delimiters the handler
+            // table keys omit.
             if kind == "preproc_include" {
                 if let Some(lib) = node
                     .child_by_field_name("path")
-                    .filter(|include_path| include_path.kind() == "system_lib_string")
+                    .filter(|include_path| {
+                        matches!(include_path.kind(), "system_lib_string" | "string_literal")
+                    })
                 {
                     if let Ok(text) = lib.utf8_text(source) {
                         includes.push(
-                            text.trim_start_matches('<')
-                                .trim_end_matches('>')
+                            text.trim_start_matches(['<', '"'])
+                                .trim_end_matches(['>', '"'])
                                 .to_string(),
                         );
                     }

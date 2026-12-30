@@ -1219,3 +1219,44 @@ async fn workspace_walk_kernel_tools_selftest_reaches_its_own_syscall() {
         keys(&out)
     );
 }
+
+/// Setup: userspace repo U includes "fuse_kernel.h" with quotes and submits
+/// via io_uring_prep_uring_cmd; kernel-role repo K defines fuse_uring_cmd.
+/// Action: walk workspace callees from U's submit. Checked result: the walk
+/// reaches K's fuse_uring_cmd; a quoted include maps like an angle-bracket
+/// one.
+#[tokio::test]
+async fn uring_cmd_quoted_include_reaches_the_handler() {
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#include \"fuse_kernel.h\"\nvoid submit(void)\n{\n\tio_uring_prep_uring_cmd(0, 0);\n}\n",
+    );
+    write_file(
+        repo_k.path(),
+        "k.c",
+        "int fuse_uring_cmd(void) { return 0; }\n",
+    );
+    mark_kernel_repo(repo_k.path());
+    let engine = engine_for(
+        &[repo_u.path(), repo_k.path()],
+        &[(repo_u.path(), &[repo_k.path()])],
+        index_dir.path(),
+    )
+    .await;
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_u, "submit", 8)
+        .await
+        .expect("workspace callees");
+    assert!(
+        reached(&out, &key_k, "::fuse_uring_cmd"),
+        "a quoted include must reach the handler: {:?}",
+        keys(&out)
+    );
+}
