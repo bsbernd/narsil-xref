@@ -162,11 +162,12 @@ pub struct SyscallEdge {
     pub call_line: usize,
 }
 
-/// The userspace<->kernel ABI boundary, keyed by syscall name.
+/// The userspace<->kernel ABI boundary, keyed by kernel repo then syscall name.
 #[derive(Default)]
 pub struct SyscallBoundary {
-    /// Syscall name -> kernel entry node.
-    pub entries: HashMap<String, SymbolLocation>,
+    /// Kernel repo key -> (syscall name -> kernel entry node). Kept per repo
+    /// so a worktree cannot shadow the main repo's entries.
+    pub entries: HashMap<String, HashMap<String, SymbolLocation>>,
     /// Caller endpoint id -> syscall sites at that caller.
     pub sites: DashMap<String, Vec<SyscallEdge>>,
     /// Kernel endpoint id -> sites trapping into it, for get_callers_workspace.
@@ -221,7 +222,7 @@ pub struct WorkspaceCallGraph {
     pub outbound: DashMap<String, Vec<CrossRepoEdge>>,
     /// Callee endpoint "repo\0key" -> reverse edges.
     pub inbound: DashMap<String, Vec<CrossRepoEdge>>,
-    /// Repo key -> repos its bare names may resolve into, in declared order.
+    /// Repo key -> repos its calls may link into (links_to), in declared order.
     pub dep_order: HashMap<String, Vec<String>>,
     /// Repo key -> role; role_of defaults an absent repo to Userspace.
     pub roles: HashMap<String, RepoRole>,
@@ -237,8 +238,9 @@ pub struct DropCounts {
     pub kernel_to_user: usize,
     /// Userspace->kernel attempts by bare name; only the syscall gateway crosses.
     pub syscall_only: usize,
-    /// Userspace names with definitions that resolve_external refused to bind.
-    pub ambiguous: usize,
+    /// Userspace names with definitions only in repos the caller's links_to
+    /// does not list.
+    pub not_listed: usize,
     /// Trap-wrapper calls whose number is not a __NR_*/SYS_* literal.
     pub trap_number_not_literal: usize,
     /// URING_CMD submission sites whose header row names a handler no kernel
@@ -253,8 +255,9 @@ impl WorkspaceCallGraph {
         self.roles.get(repo).copied().unwrap_or(RepoRole::Userspace)
     }
 
-    /// Without candidate restriction, callers can link repos their manifest excludes.
-    /// Without declared order, several external definitions remain unresolved.
+    /// Without candidate restriction, callers can link repos their links_to
+    /// excludes. A repo with no dep_order entry links nowhere. Without
+    /// declared order, several external definitions remain unresolved.
     pub fn resolve_external(&self, from_repo: &str, bare: &str) -> Option<ResolvedTarget> {
         let definitions = self.defs.get(bare)?;
         let candidates: Vec<&SymbolLocation> = definitions
@@ -266,11 +269,11 @@ impl WorkspaceCallGraph {
             1 => {
                 let definition = candidates[0];
                 match self.dep_order.get(from_repo) {
-                    Some(deps) if !deps.contains(&definition.repo) => None,
-                    _ => Some(ResolvedTarget {
+                    Some(deps) if deps.contains(&definition.repo) => Some(ResolvedTarget {
                         loc: definition.clone(),
                         kind: ResolutionKind::Unique,
                     }),
+                    _ => None,
                 }
             }
             _ => {
@@ -5137,23 +5140,20 @@ void run_case(void) { probe(); }
         }
     }
 
-    // The workspace has one helper definition, in repo-b.
-    // Resolving helper from repo-a returns that location with Unique.
+    // The workspace has one helper definition, in repo-b, and repo-a lists no
+    // links_to. Without a dep_order entry nothing links, not even a unique
+    // definition.
     #[test]
-    fn resolve_external_links_a_unique_definition() {
+    fn resolve_external_without_dep_order_links_nothing() {
         let ws = WorkspaceCallGraph::default();
         ws.defs.insert(
             "helper".to_string(),
             vec![workspace_definition("repo-b", "lib/helper.c", "helper", 7)],
         );
 
-        let resolved = ws.resolve_external("repo-a", "helper").unwrap();
+        let resolved = ws.resolve_external("repo-a", "helper");
 
-        assert_eq!(resolved.kind, ResolutionKind::Unique);
-        assert_eq!(resolved.loc.repo, "repo-b");
-        assert_eq!(resolved.loc.key, "lib/helper.c::helper");
-        assert_eq!(resolved.loc.file_path, "lib/helper.c");
-        assert_eq!(resolved.loc.line, 7);
+        assert!(resolved.is_none());
     }
 
     // The workspace has helper definitions in repo-b and repo-c.

@@ -156,6 +156,10 @@ pub struct RepoEntrySettings {
     /// Repository path.
     pub path: PathBuf,
 
+    /// Repos this repo's calls may link into, as paths. Empty = no cross-repo links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links_to: Vec<String>,
+
     /// Restrict the base (tree-sitter) index to these paths for this repo.
     /// Overrides the global --index-filter when non-empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

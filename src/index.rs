@@ -226,6 +226,8 @@ struct CompiledRepoSettings {
     index_filter: Vec<ScopeRule>,
     /// Effective `--lsp-scope` rules for this repo (empty = whole repo).
     lsp_scope: Vec<ScopeRule>,
+    /// Canonical keys of the repos this repo's calls may link into.
+    links_to: Vec<String>,
     /// Per-repo gtags enable override (`gtags: { enabled }`). None = global intent.
     gtags_enabled: Option<bool>,
     /// Per-repo gtags auto-generate override (`gtags: { generate }`). None = global flag.
@@ -504,9 +506,6 @@ pub struct WorkspaceManifest {
     /// Repo key -> role; a repo absent from the map is userspace.
     #[serde(default)]
     pub roles: HashMap<String, RepoRole>,
-    /// Repo key -> repos its bare names may resolve into, in declared order.
-    #[serde(default)]
-    pub dependencies: HashMap<String, Vec<String>>,
     /// UAPI header -> kernel handlers for IORING_OP_URING_CMD submissions.
     #[serde(default)]
     pub uring_cmd_handlers: HashMap<String, Vec<String>>,
@@ -519,7 +518,6 @@ impl Default for WorkspaceManifest {
     fn default() -> Self {
         Self {
             roles: HashMap::new(),
-            dependencies: HashMap::new(),
             uring_cmd_handlers: CallGraph::URING_CMD_HANDLERS
                 .iter()
                 .map(|(header, handlers)| {
@@ -540,8 +538,6 @@ impl Default for WorkspaceManifest {
 struct RawWorkspaceManifest {
     #[serde(default)]
     roles: HashMap<String, serde_json::Value>,
-    #[serde(default)]
-    dependencies: HashMap<String, Vec<String>>,
     #[serde(default)]
     uring_cmd_handlers: HashMap<String, Vec<String>>,
 }
@@ -919,6 +915,19 @@ impl CodeIntelEngine {
                 gtags_enabled: entry.gtags.as_ref().and_then(|g| g.enabled),
                 gtags_generate: entry.gtags.as_ref().and_then(|g| g.generate),
                 compile_commands_min_coverage_pct: entry.compile_commands_min_coverage_pct,
+                links_to: entry
+                    .links_to
+                    .iter()
+                    .filter_map(|path| {
+                        match expand_path(Path::new(path)).and_then(|p| canonical_repo_key(&p)) {
+                            Ok(key) => Some(key),
+                            Err(e) => {
+                                warn!("links_to path {:?} ignored: {}", path, e);
+                                None
+                            }
+                        }
+                    })
+                    .collect(),
             };
         let mut repo_settings: std::collections::HashMap<String, CompiledRepoSettings> =
             std::collections::HashMap::new();
@@ -931,6 +940,22 @@ impl CodeIntelEngine {
                 }
             };
             repo_settings.insert(key, compile_entry(entry));
+        }
+        // A links_to key outside the indexed repos can never resolve; drop it
+        // naming both repos so the typo does not pass silent.
+        let configured_keys: std::collections::HashSet<String> = expanded_repos
+            .iter()
+            .filter_map(|path| canonical_repo_key(path).ok())
+            .collect();
+        for (key, compiled) in repo_settings.iter_mut() {
+            compiled.links_to.retain(|link| {
+                if configured_keys.contains(link) {
+                    true
+                } else {
+                    warn!("repo {}: links_to repo {} is not a configured repo", key, link);
+                    false
+                }
+            });
         }
         let unlisted_repo_settings = compile_entry(&options.unlisted_repo_settings);
 
@@ -1341,10 +1366,7 @@ impl CodeIntelEngine {
                 return WorkspaceManifest::default();
             }
         };
-        let mut manifest = WorkspaceManifest {
-            dependencies: raw.dependencies,
-            ..Default::default()
-        };
+        let mut manifest = WorkspaceManifest::default();
         // A user row replaces the whole built-in list on the same header key.
         for (header, handlers) in raw.uring_cmd_handlers {
             manifest.uring_cmd_handlers.insert(header, handlers);
@@ -1577,9 +1599,17 @@ impl CodeIntelEngine {
     /// find_syscall_define_sites fingerprint cache limits that walk to
     /// changed repos.
     fn rebuild_workspace_call_graph(&self) {
+        // Read the compiled map directly: repo_settings_entry() falls back to
+        // the main repo for worktrees, which would give a worktree its main
+        // repo's links.
+        let dep_order: HashMap<String, Vec<String>> = self
+            .repo_settings
+            .iter()
+            .map(|(key, compiled)| (key.clone(), compiled.links_to.clone()))
+            .collect();
         let mut ws = WorkspaceCallGraph {
             roles: self.resolve_roles(),
-            dep_order: self.load_workspace_manifest().dependencies,
+            dep_order,
             ..Default::default()
         };
         let (kernel_repos, userspace_repos) = self.partition_by_role(&ws.roles);
@@ -1627,13 +1657,15 @@ impl CodeIntelEngine {
             }
         }
 
-        // Syscall boundary: the kernel entry table, then the userspace trap
+        // Syscall boundary: the kernel entry table, per kernel repo so a
+        // worktree cannot shadow the main repo, then the userspace trap
         // sites read from the raw sites each repo's call-graph walk collected.
         let mut boundary = SyscallBoundary::default();
         for kernel_repo in &kernel_repos {
-            boundary
-                .entries
-                .extend(self.index_syscall_definitions(kernel_repo));
+            boundary.entries.insert(
+                kernel_repo.clone(),
+                self.index_syscall_definitions(kernel_repo),
+            );
         }
         for repo in userspace_repos.iter().chain(kernel_repos.iter()) {
             let (sites, not_literal) = self.detect_syscall_sites(repo);
@@ -1642,7 +1674,21 @@ impl CodeIntelEngine {
                 if effective_role(ws.role_of(repo), &syscall_edge.from) == RepoRole::Kernel {
                     continue;
                 }
-                syscall_edge.to = boundary.entries.get(&syscall_edge.syscall).cloned();
+                // A kernel repo's own tools/ selftests trap into their own
+                // kernel; any other repo reaches only a kernel repo its
+                // links_to lists, first match wins.
+                syscall_edge.to = if let Some(own_entries) = boundary.entries.get(repo) {
+                    own_entries.get(&syscall_edge.syscall).cloned()
+                } else {
+                    ws.dep_order.get(repo).and_then(|links| {
+                        links.iter().find_map(|link| {
+                            boundary
+                                .entries
+                                .get(link)
+                                .and_then(|entries| entries.get(&syscall_edge.syscall).cloned())
+                        })
+                    })
+                };
                 boundary
                     .sites
                     .entry(endpoint_id(&syscall_edge.from.repo, &syscall_edge.from.key))
@@ -1680,13 +1726,23 @@ impl CodeIntelEngine {
                         continue;
                     };
                     for handler in handlers {
+                        // The first linked kernel repo defining the handler
+                        // wins; an unlisted kernel repo never receives the edge.
                         let mut targets = Vec::new();
-                        for kernel_repo in &kernel_repos {
-                            let Some(kernel_graph) = self.call_graphs.get(kernel_repo) else {
-                                continue;
-                            };
-                            for key in kernel_graph.lookup_by_name(handler) {
-                                targets.push(kernel_graph.location_of(kernel_repo, &key));
+                        if let Some(links) = ws.dep_order.get(repo) {
+                            for link in links {
+                                if ws.role_of(link) != RepoRole::Kernel {
+                                    continue;
+                                }
+                                let Some(kernel_graph) = self.call_graphs.get(link) else {
+                                    continue;
+                                };
+                                for key in kernel_graph.lookup_by_name(handler) {
+                                    targets.push(kernel_graph.location_of(link, &key));
+                                }
+                                if !targets.is_empty() {
+                                    break;
+                                }
                             }
                         }
                         for site in &raw.sites {
@@ -1720,7 +1776,7 @@ impl CodeIntelEngine {
                                 0 => {
                                     if self.uring_cmd_handler_warned.insert(handler.clone()) {
                                         warn!(
-                                            "workspace: URING_CMD handler {} named in {} has no definition in any kernel repo",
+                                            "workspace: URING_CMD handler {} named in {} has no definition in a linked kernel repo",
                                             handler, call_file
                                         );
                                     }
@@ -1763,10 +1819,10 @@ impl CodeIntelEngine {
                         continue; // linked in pass 2
                     }
                     if ws.defs.contains_key(bare) {
-                        ws.dropped.ambiguous += 1;
+                        ws.dropped.not_listed += 1;
                         continue;
                     }
-                    if boundary.entries.contains_key(bare) {
+                    if boundary.entries.values().any(|entries| entries.contains_key(bare)) {
                         // userspace named a syscall without the gateway
                         ws.dropped.syscall_only += 1;
                     }
@@ -12069,13 +12125,13 @@ fn not_ready_note(not_ready: &[String]) -> String {
 fn workspace_counts_footer(walk_stats: &DropCounts, build_dropped: &DropCounts) -> String {
     format!(
         "(this walk: {} kernel->user, {} syscall-only; build totals: {} kernel->user, \
-         {} syscall-only-by-name, {} ambiguous, {} trap-number-not-literal, \
+         {} syscall-only-by-name, {} not-listed, {} trap-number-not-literal, \
          {} uring-cmd-handler-unresolved)\n",
         walk_stats.kernel_to_user,
         walk_stats.syscall_only,
         build_dropped.kernel_to_user,
         build_dropped.syscall_only,
-        build_dropped.ambiguous,
+        build_dropped.not_listed,
         build_dropped.trap_number_not_literal,
         build_dropped.uring_cmd_handler_unresolved
     )

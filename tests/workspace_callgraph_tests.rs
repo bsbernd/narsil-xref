@@ -2,6 +2,7 @@
 //! the kernel boundary, walked through the engine's workspace methods.
 
 use narsil_xref::callgraph::SymbolLocation;
+use narsil_xref::config::schema::RepoEntrySettings;
 use narsil_xref::index::{CodeIntelEngine, EngineOptions};
 use narsil_xref::response_budget::{ListWindow, DEFAULT_LIST_LIMIT};
 use narsil_xref::tool_handlers::ToolRegistry;
@@ -23,12 +24,29 @@ fn write_file(repo: &Path, relative: &str, content: &str) {
 
 /// In-process engine over the given repos with call graphs enabled; returns
 /// after the first index pass and the workspace federation build have run.
-async fn engine_for(repos: &[&Path], index_dir: &Path) -> CodeIntelEngine {
+/// `links_to` lists, per repo, the repo paths its calls may link into.
+async fn engine_for(
+    repos: &[&Path],
+    links_to: &[(&Path, &[&Path])],
+    index_dir: &Path,
+) -> CodeIntelEngine {
+    let repo_settings = links_to
+        .iter()
+        .map(|(repo, targets)| RepoEntrySettings {
+            path: repo.to_path_buf(),
+            links_to: targets
+                .iter()
+                .map(|target| target.to_string_lossy().into_owned())
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
     let engine = CodeIntelEngine::with_options(
         index_dir.to_path_buf(),
         repos.iter().map(|repo| repo.to_path_buf()).collect(),
         EngineOptions {
             call_graph_enabled: true,
+            repo_settings,
             ..Default::default()
         },
     )
@@ -70,7 +88,7 @@ async fn workspace_walk_crosses_a_unique_cross_repo_link() {
         "int call_helper(void) { return helper(); }\n",
     );
     write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
-    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], &[(repo_a.path(), &[repo_b.path()])], index_dir.path()).await;
     let key_a = repo_key(repo_a.path());
     let key_b = repo_key(repo_b.path());
 
@@ -139,6 +157,7 @@ async fn workspace_walk_leaves_an_ambiguous_name_unlinked() {
     write_file(repo_c.path(), "c.c", "int helper(void) { return 43; }\n");
     let engine = engine_for(
         &[repo_a.path(), repo_b.path(), repo_c.path()],
+        &[],
         index_dir.path(),
     )
     .await;
@@ -190,7 +209,7 @@ async fn workspace_walk_crosses_the_syscall_gateway() {
         "k.c",
         "static int khelper(int x) { return x + 1; }\n\nSYSCALL_DEFINE1(foo, int, x)\n{\n\treturn khelper(x);\n}\n",
     );
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_u.path(), &[repo_k.path()])], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
 
@@ -242,7 +261,7 @@ async fn workspace_walk_never_re_enters_userspace_from_kernel_code() {
         "tools/t.c",
         "int thelper(void) { return 2; }\n",
     );
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
 
@@ -294,7 +313,7 @@ async fn workspace_walk_treats_kernel_tools_dir_as_userspace() {
         "tools/t.c",
         "int tool_call(void) { return helper(); }\n",
     );
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_k.path(), &[repo_u.path()])], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
 
@@ -331,7 +350,7 @@ async fn workspace_walk_binds_the_native_syscall_entry_only() {
         "k.c",
         "SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)\n{\n\treturn 0;\n}\n\nCOMPAT_SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)\n{\n\treturn 1;\n}\n",
     );
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_u.path(), &[repo_k.path()])], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
 
@@ -381,7 +400,7 @@ async fn workspace_walk_ignores_a_trap_with_a_variable_number() {
         "k.c",
         "SYSCALL_DEFINE1(foo, int, x)\n{\n\treturn x;\n}\n",
     );
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
 
@@ -431,7 +450,7 @@ async fn cross_repo_flag_defaults_to_the_per_repo_answer() {
         "int call_helper(void) { return helper(); }\n",
     );
     write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
-    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], &[(repo_a.path(), &[repo_b.path()])], index_dir.path()).await;
     let key_a = repo_key(repo_a.path());
     let key_b = repo_key(repo_b.path());
     let registry = ToolRegistry::new();
@@ -504,7 +523,7 @@ async fn cross_repo_flag_defaults_to_the_per_repo_answer() {
         "{workspace}"
     );
     assert!(workspace.contains("syscall-only-by-name"), "{workspace}");
-    assert!(workspace.contains("ambiguous"), "{workspace}");
+    assert!(workspace.contains("not-listed"), "{workspace}");
     assert!(workspace.contains("trap-number-not-literal"), "{workspace}");
 
     // The cache keeps the two modes apart in either order: the per-repo query
@@ -550,7 +569,7 @@ async fn cross_repo_walk_keeps_the_transitive_depth_semantics() {
         "b.c",
         "static int blocal(void) { return 2; }\nint helper(void) { return blocal() + 42; }\n",
     );
-    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], &[(repo_a.path(), &[repo_b.path()])], index_dir.path()).await;
     let key_a = repo_key(repo_a.path());
     let registry = ToolRegistry::new();
 
@@ -603,7 +622,7 @@ async fn cross_repo_output_tags_the_syscall_gateway_and_kernel_intra() {
         "k.c",
         "static int khelper(int x) { return x + 1; }\n\nSYSCALL_DEFINE1(foo, int, x)\n{\n\treturn khelper(x);\n}\n",
     );
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_u.path(), &[repo_k.path()])], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
     let registry = ToolRegistry::new();
@@ -643,7 +662,7 @@ async fn find_call_path_cross_repo_names_repos_and_tags_per_hop() {
         "static int local(void) { return 1; }\nint call_helper(void) { return local() + helper(); }\n",
     );
     write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
-    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], &[(repo_a.path(), &[repo_b.path()])], index_dir.path()).await;
     let key_a = repo_key(repo_a.path());
     let key_b = repo_key(repo_b.path());
     let registry = ToolRegistry::new();
@@ -709,7 +728,7 @@ async fn cross_repo_output_applies_exclude_tests_and_the_list_cap() {
         "int testonly(void) { return 5; }\n",
     );
     write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
-    let engine = engine_for(&[repo_a.path(), repo_b.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], &[(repo_a.path(), &[repo_b.path()])], index_dir.path()).await;
     let key_a = repo_key(repo_a.path());
     let registry = ToolRegistry::new();
 
@@ -780,7 +799,7 @@ async fn uring_cmd_walk_crosses_to_the_header_named_handler() {
         "int ublk_ctrl_uring_cmd(void) { return 0; }\n",
     );
     mark_kernel_repo(repo_k.path());
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_u.path(), &[repo_k.path()])], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
 
@@ -832,7 +851,7 @@ async fn uring_cmd_user_manifest_row_maps_a_new_header() {
     );
     let previous_dir = std::env::current_dir().unwrap();
     std::env::set_current_dir(manifest_dir.path()).unwrap();
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_u.path(), &[repo_k.path()])], index_dir.path()).await;
     std::env::set_current_dir(previous_dir).unwrap();
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
@@ -880,7 +899,7 @@ async fn uring_cmd_user_row_overrides_a_builtin_header() {
     );
     let previous_dir = std::env::current_dir().unwrap();
     std::env::set_current_dir(manifest_dir.path()).unwrap();
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_u.path(), &[repo_k.path()])], index_dir.path()).await;
     std::env::set_current_dir(previous_dir).unwrap();
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
@@ -918,7 +937,7 @@ async fn uring_cmd_unresolved_handler_is_counted_not_linked() {
     );
     write_file(repo_k.path(), "k.c", "int kunrelated(void) { return 0; }\n");
     mark_kernel_repo(repo_k.path());
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_u.path(), &[repo_k.path()])], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
     let registry = ToolRegistry::new();
@@ -958,7 +977,7 @@ async fn uring_cmd_without_a_mapped_include_is_not_counted() {
         "int ublk_ctrl_uring_cmd(void) { return 0; }\n",
     );
     mark_kernel_repo(repo_k.path());
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
     let registry = ToolRegistry::new();
@@ -1000,7 +1019,7 @@ async fn uring_cmd_list_links_defined_handlers_and_counts_the_missing_one() {
         "int ublk_ctrl_uring_cmd(void) { return 0; }\nint ublk_ch_uring_cmd(void) { return 0; }\n",
     );
     mark_kernel_repo(repo_k.path());
-    let engine = engine_for(&[repo_u.path(), repo_k.path()], index_dir.path()).await;
+    let engine = engine_for(&[repo_u.path(), repo_k.path()], &[(repo_u.path(), &[repo_k.path()])], index_dir.path()).await;
     let key_u = repo_key(repo_u.path());
     let key_k = repo_key(repo_k.path());
 
@@ -1024,5 +1043,179 @@ async fn uring_cmd_list_links_defined_handlers_and_counts_the_missing_one() {
     assert!(
         answer.contains("1 uring-cmd-handler-unresolved"),
         "one site times one missing handler name must count once: {answer}"
+    );
+}
+
+/// Setup: repo A calls `helper`, which only repo B defines, and A lists no
+/// links_to. Action: walk the workspace callees of A's caller and find the
+/// workspace call path to B's helper. Checked result: no edge and no path; a
+/// definition in another repo links only when that repo is listed.
+#[tokio::test]
+async fn workspace_walk_without_links_to_links_nothing() {
+    let repo_a = tempfile::TempDir::new().unwrap();
+    let repo_b = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_a.path(),
+        "a.c",
+        "int call_helper(void) { return helper(); }\n",
+    );
+    write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
+    let engine = engine_for(&[repo_a.path(), repo_b.path()], &[], index_dir.path()).await;
+    let key_a = repo_key(repo_a.path());
+    let key_b = repo_key(repo_b.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_a, "call_helper", 8)
+        .await
+        .expect("workspace callees");
+    assert!(
+        !reached(&out, &key_b, "::helper"),
+        "no links_to means no link, even for a unique definition: {:?}",
+        keys(&out)
+    );
+
+    let (path, _) = engine
+        .find_call_path_workspace(&key_a, "call_helper", &key_b, "helper")
+        .await
+        .expect("workspace call path");
+    assert!(path.is_none(), "no links_to means no path: {:?}", path);
+}
+
+/// Setup: repos B and C both define `helper`; repo A calls it and lists
+/// [B, C] in links_to. Action: walk the workspace callees of A's caller.
+/// Checked result: the walk reaches B's helper, the first listed repo, and
+/// never C's.
+#[tokio::test]
+async fn workspace_walk_links_the_first_listed_repo() {
+    let repo_a = tempfile::TempDir::new().unwrap();
+    let repo_b = tempfile::TempDir::new().unwrap();
+    let repo_c = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_a.path(),
+        "a.c",
+        "int call_helper(void) { return helper(); }\n",
+    );
+    write_file(repo_b.path(), "b.c", "int helper(void) { return 42; }\n");
+    write_file(repo_c.path(), "c.c", "int helper(void) { return 43; }\n");
+    let engine = engine_for(
+        &[repo_a.path(), repo_b.path(), repo_c.path()],
+        &[(repo_a.path(), &[repo_b.path(), repo_c.path()])],
+        index_dir.path(),
+    )
+    .await;
+    let key_a = repo_key(repo_a.path());
+    let key_b = repo_key(repo_b.path());
+    let key_c = repo_key(repo_c.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_a, "call_helper", 8)
+        .await
+        .expect("workspace callees");
+    assert!(
+        reached(&out, &key_b, "::helper"),
+        "the first listed repo must win: {:?}",
+        keys(&out)
+    );
+    assert!(
+        !reached(&out, &key_c, "::helper"),
+        "the second listed repo must not also link: {:?}",
+        keys(&out)
+    );
+}
+
+/// Setup: userspace repo U traps __NR_foo and lists only the main kernel K in
+/// links_to; a worktree W of K defines the same SYSCALL_DEFINE1(foo). Action:
+/// walk workspace callees from U's trap and workspace callers of W's foo
+/// entry. Checked result: the trap reaches K's foo, never W's, and W's entry
+/// has no callers; the unlisted worktree shadows nothing.
+#[tokio::test]
+async fn workspace_walk_trap_reaches_the_listed_kernel_not_a_worktree() {
+    let repo_u = tempfile::TempDir::new().unwrap();
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let repo_w = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_u.path(),
+        "u.c",
+        "#define __NR_foo 421\nlong syscall(long number, ...);\n\nlong trap_foo(void)\n{\n\treturn syscall(__NR_foo, 1);\n}\n",
+    );
+    write_file(
+        repo_k.path(),
+        "k.c",
+        "SYSCALL_DEFINE1(foo, int, x)\n{\n\treturn x;\n}\n",
+    );
+    write_file(
+        repo_w.path(),
+        "k.c",
+        "SYSCALL_DEFINE1(foo, int, x)\n{\n\treturn x;\n}\n",
+    );
+    let engine = engine_for(
+        &[repo_u.path(), repo_k.path(), repo_w.path()],
+        &[(repo_u.path(), &[repo_k.path()])],
+        index_dir.path(),
+    )
+    .await;
+    let key_u = repo_key(repo_u.path());
+    let key_k = repo_key(repo_k.path());
+    let key_w = repo_key(repo_w.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_u, "trap_foo", 8)
+        .await
+        .expect("workspace callees");
+    assert!(
+        reached(&out, &key_k, "::foo"),
+        "the trap must reach the listed kernel: {:?}",
+        keys(&out)
+    );
+    assert!(
+        !reached(&out, &key_w, "::foo"),
+        "the unlisted worktree must not shadow the main repo: {:?}",
+        keys(&out)
+    );
+
+    let (callers, _) = engine
+        .get_callers_workspace(&key_w, "foo", 8)
+        .await
+        .expect("workspace callers");
+    assert!(
+        callers.is_empty(),
+        "the worktree has no links: {:?}",
+        keys(&callers)
+    );
+}
+
+/// Setup: kernel-role repo K defines SYSCALL_DEFINE1(foo) and its tools/t.c
+/// selftest traps __NR_foo; no repo lists any links_to. Action: walk workspace
+/// callees from the selftest's trap function. Checked result: the walk reaches
+/// K's own foo entry; a kernel repo's tools/ code traps into its own kernel
+/// without links_to.
+#[tokio::test]
+async fn workspace_walk_kernel_tools_selftest_reaches_its_own_syscall() {
+    let repo_k = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    write_file(
+        repo_k.path(),
+        "k.c",
+        "SYSCALL_DEFINE1(foo, int, x)\n{\n\treturn x;\n}\n",
+    );
+    write_file(
+        repo_k.path(),
+        "tools/t.c",
+        "#define __NR_foo 421\nlong syscall(long number, ...);\n\nlong selftest_trap(void)\n{\n\treturn syscall(__NR_foo, 1);\n}\n",
+    );
+    let engine = engine_for(&[repo_k.path()], &[], index_dir.path()).await;
+    let key_k = repo_key(repo_k.path());
+
+    let (out, _) = engine
+        .get_callees_workspace(&key_k, "selftest_trap", 8)
+        .await
+        .expect("workspace callees");
+    assert!(
+        reached(&out, &key_k, "::foo"),
+        "the tools/ selftest must reach its own kernel's entry: {:?}",
+        keys(&out)
     );
 }
